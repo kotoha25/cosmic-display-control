@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=COSMIC Display Control
+Comment=A native display-control applet and configuration utility for the COSMIC desktop environment
+Type=Application
+Icon=io.github.kotoha25.CosmicDisplayControl
+Exec=cosmic-display-control
+Terminal=false
+StartupNotify=true
+Categories=COSMIC;Settings;HardwareSettings;
+Keywords=COSMIC;display;monitor;screen;

@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.kotoha25.CosmicDisplayControl</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MPL-2.0</project_license>
+  <name>COSMIC Display Control</name>
+  <summary>A native display-control applet and configuration utility for the COSMIC desktop environment</summary>
+  <icon type="stock">io.github.kotoha25.CosmicDisplayControl</icon>
+  <launchable type="desktop-id">io.github.kotoha25.CosmicDisplayControl.desktop</launchable>
+  <provides>
+    <id>com.system76.CosmicApplet</id>
+    <binaries>
+      <binary>cosmic-display-control</binary>
+      <binary>cosmic-display-control-applet</binary>
+    </binaries>
+  </provides>
+  <requires>
+    <display_length compare="ge">360</display_length>
+  </requires>
+  <supports>
+    <control>keyboard</control>
+    <control>pointing</control>
+    <control>touch</control>
+  </supports>
+  <categories>
+    <category>COSMIC</category>
+  </categories>
+  <keywords>
+    <keyword>COSMIC</keyword>
+    <keyword>display</keyword>
+    <keyword>monitor</keyword>
+  </keywords>
+  <content_rating type="oars-1.1" />
+</component>

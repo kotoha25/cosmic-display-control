@@ -1,0 +1,13 @@
+[Desktop Entry]
+Name=COSMIC Display Control
+Comment=Quick access to connected display settings
+Type=Application
+Icon=io.github.kotoha25.CosmicDisplayControl
+Exec=cosmic-display-control-applet
+Terminal=false
+StartupNotify=true
+Categories=COSMIC;
+Keywords=COSMIC;display;monitor;screen;
+NoDisplay=true
+X-CosmicApplet=true
+X-CosmicHoverPopup=Auto
