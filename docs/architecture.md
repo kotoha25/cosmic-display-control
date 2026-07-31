@@ -88,34 +88,42 @@ COSMIC Settings, and then applies any remaining independent layout delta.
 The real adapter wraps the official `cosmic-randr` library in a dedicated
 worker. It binds wlroots output management at runtime and augments it with the
 COSMIC extension only when advertised. Every candidate references a snapshot
-generation. Protocol operations are serialized, and request submission is
-never treated as success: `test`, `apply`, and `restore` resolve only after the
-compositor reports success. An applied transaction additionally waits for the
-resulting manager snapshot before the confirmation period begins. A successful
-test returns the effective snapshot captured immediately before submission;
-that snapshot is the rollback baseline even if the test emits transient manager
-state.
+generation. The backend's `test` method is a non-mutating preflight: it checks
+that generation and captures the effective rollback snapshot without creating
+or submitting a Wayland configuration. Apply and Restore operations are
+serialized, and request submission is never treated as success: both resolve
+only after the compositor reports success and publishes the matching manager
+snapshot.
 
 Mode IDs are assigned after sorting the compositor modes by resolution,
 refresh rate, and preference. The same ordering is used to construct protocol
 requests, keeping selections stable across manager snapshots.
 
 The backend compares each candidate with the authoritative baseline snapshot.
-An isolated mirror edit emits only `mirror_head(target, source, None)`;
-`cosmic-randr` preserves unspecified heads and properties. Real mode, scale,
-transform, position, and enablement edits emit only their changed fields;
-unmirror uses the dedicated two-phase transition below. Backend logs record
-the resulting delta without treating request submission as confirmation.
+Every mirror-membership edit is structural. Entering Mirror or changing its
+source emits only `mirror_head(target, source, None)`; leaving Mirror emits only
+`enable_head(target, None)`. These are the same operations used by COSMIC
+Settings through the official `cosmic-randr` CLI. Enable and disable likewise
+emit only their dedicated head action. `cosmic-randr` preserves unspecified
+heads and properties. Real mode, scale, transform, and position edits emit only
+their changed fields. Backend logs record the resulting delta without treating
+request submission as confirmation.
 
-COSMIC can publish a tested Mirror-to-Extend candidate as provisional manager
-state without materializing an independent physical output, after which the
-corresponding complete apply may remain unanswered. The backend therefore
-does not issue a compositor test for this one transition. It retains the
-pre-change snapshot as rollback, directly enables former targets with no
-physical properties, and waits until the manager reports them independent.
-If that snapshot does not yet match the requested layout, a second apply sends
-the remaining ordinary property deltas. Confirmation begins only after the
-final snapshot is observed.
+COSMIC can mishandle test requests and full configurations, including powering
+displays down or terminating applications. The backend therefore never issues
+a compositor test for any display edit. It retains the pre-change snapshot as
+rollback and submits only the minimal requested action. Structural mirror,
+enable, disable, and unmirror actions omit physical properties. Ordinary mode,
+position, scale, and transform edits include only changed fields, and unchanged
+heads are omitted. If a structural snapshot activates a formerly disabled
+independent output, its compositor-selected mode, position, scale, and
+transform become the effective candidate; those properties are not immediately
+resent. Pure enablement and pure Mirror-entry/source changes must finish in
+this phase; an unexpected delta is rejected rather than followed by another
+output configuration. Intentionally combined operations may use a second Apply
+containing only their remaining property deltas. Mirror-to-Extend still
+restores the former target's saved independent properties in this second
+phase. Confirmation begins only after the final snapshot is observed.
 
 Generated proxies and transient object IDs never leave the backend. Domain IDs
 are regenerated for each coherent snapshot; persistence matches manufacturer,
@@ -127,35 +135,44 @@ All changes follow:
 
 1. Refresh and rebase onto the latest compositor generation.
 2. Pure validation.
-3. Compositor test and confirmed protocol response.
+3. Non-mutating generation and capability preflight.
 4. Atomic persistence of the rollback candidate.
-5. Complete configuration apply and confirmed protocol response.
+5. Minimal-delta Apply and confirmed protocol response.
 6. Resulting observed compositor snapshot.
 7. Twenty-second confirmation.
 8. Confirmed-state persistence or rollback.
 
 Generation-only races before compositor submission are retried up to three
-times without surfacing backend terminology. Once a test succeeds, its pre-test
-rollback is persisted once and remains unchanged across every retry. Manual
+times without surfacing backend terminology. Once preflight succeeds, its
+pre-apply rollback is persisted once and remains unchanged across every retry. Manual
 revert, timeout, and interrupted retry recovery all use that same baseline. A
 connected-output topology change is never retried automatically: surviving
 edits are rebased for review.
+On startup, a pending rollback that already matches the authoritative snapshot
+is adopted and cleared without submitting a Wayland configuration. The backend
+completes preflight locally and completes any semantically equivalent Apply or
+Restore directly from its baseline snapshot, avoiding empty protocol
+transactions that cannot produce a new manager snapshot. If only XWayland
+primary differs, Apply or Restore sends the dedicated COSMIC primary request
+directly. That operation completes only after a manager snapshot reports the
+requested primary; no empty output configuration is used.
 The Wayland worker retains the eight most recent coherent snapshots. An older
 generation is normally accepted only when its complete output and capability
 state is identical to the current snapshot, and the operation is then
-associated with the current generation. The sole exception is an `apply`
-whose current state exactly matches a tested non-unmirror candidate: unchanged
-protocol inventory allows it to use the original pre-test baseline.
-Missing history, a different candidate, or any topology, identity, advertised
-mode, or capability difference remains a stale-state error.
+associated with the current generation. Missing history or any topology,
+identity, advertised mode, capability, or effective output-state difference
+remains a stale-state error.
 
 Rollback completion adopts the compositor's resulting snapshot before returning
 to idle. The raw snapshot remains observed state, while the rollback candidate
 remains the confirmed editable draft so physical properties hidden by a Mirror
 target are available to the next Extend. Matching Mirror membership confirms
 the target even when COSMIC omits or rewrites those hidden properties. A
-rollback failure remains recoverable and preserves the persisted pending
-rollback.
+disabled output is handled the same way for mode, position, scale, and
+transform: its saved values remain editable state for the next activation and
+are not required to match the compositor while the head is off. Enabled state
+and mirror membership remain authoritative. A rollback failure remains
+recoverable and preserves the persisted pending rollback.
 
 Closing a transaction error resets the authoritative service failure and
 refreshes backend state before returning to idle. Identify is enabled only

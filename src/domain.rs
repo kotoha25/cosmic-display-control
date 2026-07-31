@@ -25,7 +25,7 @@ pub struct Point {
     pub y: i32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct PixelSize {
     pub width: u32,
     pub height: u32,
@@ -98,6 +98,14 @@ pub struct HardwareIdentity {
     pub make: Option<String>,
     pub model: Option<String>,
     pub serial: Option<String>,
+    #[serde(default)]
+    pub edid_hash: Option<String>,
+    #[serde(default)]
+    pub physical_size_mm: Option<PixelSize>,
+    #[serde(default)]
+    pub drm_path: Option<String>,
+    #[serde(default)]
+    pub dock_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -515,11 +523,11 @@ pub fn normalize(configuration: &mut DisplayConfiguration) {
         return;
     };
     let min_y = positions.iter().map(|point| point.y).min().unwrap_or(0);
-    for output in configuration
-        .outputs
-        .values_mut()
-        .filter(|output| output.enabled && output.mirror_of.is_none())
-    {
+    // The active independent layout defines the compositor origin, but every
+    // saved output position belongs to the same coordinate space. Applying the
+    // translation only to active heads would make a disabled head appear to
+    // move relative to the layout, and could place it over another display.
+    for output in configuration.outputs.values_mut() {
         output.position.x -= min_x;
         output.position.y -= min_y;
     }
@@ -540,12 +548,29 @@ pub(crate) fn configuration_matches_snapshot(
     expected: &DisplayConfiguration,
     snapshot: &ObservedSnapshot,
 ) -> bool {
+    let mut expected = expected.clone();
     let mut observed = DisplayConfiguration::from_snapshot(snapshot);
+    // Bring both configurations into the active layout's coordinate space
+    // before filling properties that the compositor cannot report. Otherwise,
+    // copying a disabled output's saved position first can apply the observed
+    // layout translation to it a second time.
+    normalize(&mut expected);
+    normalize(&mut observed);
     for (&id, expected_output) in &expected.outputs {
-        let Some(source) = expected_output.mirror_of else {
+        let Some(observed_output) = observed.outputs.get_mut(&id) else {
             continue;
         };
-        let Some(observed_output) = observed.outputs.get_mut(&id) else {
+        if !expected_output.enabled && !observed_output.enabled {
+            // A disabled head does not expose authoritative physical state.
+            // Keep the saved values available for its next activation without
+            // requiring the compositor to echo them while the head is off.
+            observed_output.mode = expected_output.mode;
+            observed_output.position = expected_output.position;
+            observed_output.scale = expected_output.scale;
+            observed_output.transform = expected_output.transform;
+            continue;
+        }
+        let Some(source) = expected_output.mirror_of else {
             continue;
         };
         if observed_output.enabled == expected_output.enabled
@@ -560,7 +585,34 @@ pub(crate) fn configuration_matches_snapshot(
             observed_output.transform = expected_output.transform;
         }
     }
-    configurations_equivalent(expected, &observed)
+    expected == observed
+}
+
+pub(crate) fn reconcile_activated_output_defaults(
+    baseline: &DisplayConfiguration,
+    requested: &mut DisplayConfiguration,
+    applied: &ObservedSnapshot,
+) {
+    for (&id, configured) in &mut requested.outputs {
+        let Some(previous) = baseline.outputs.get(&id) else {
+            continue;
+        };
+        let Some(observed) = applied.outputs.get(&id) else {
+            continue;
+        };
+        if previous.enabled
+            || !configured.enabled
+            || configured.mirror_of.is_some()
+            || !observed.enabled
+            || observed.mirroring.is_some()
+        {
+            continue;
+        }
+        configured.mode = observed.current_mode;
+        configured.position = observed.position;
+        configured.scale = observed.scale;
+        configured.transform = observed.transform;
+    }
 }
 
 #[must_use]
@@ -1290,7 +1342,7 @@ pub enum MirrorError {
     InvalidConfiguration(Vec<ValidationIssue>),
 }
 
-/// An enabled explicit-mirror group and the output that supplies its content.
+/// An explicit-mirror group and the output that supplies its content.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MirrorGroup {
     /// Output whose content is copied to the other members.
@@ -1311,6 +1363,31 @@ fn mirror_group_members(
         }
     }
     groups
+}
+
+/// Returns configured mirror groups, retaining disabled members so the UI can
+/// keep their relationship visible and editable.
+#[must_use]
+pub fn configured_mirror_groups(configuration: &DisplayConfiguration) -> Vec<MirrorGroup> {
+    let mut groups: BTreeMap<OutputId, BTreeSet<OutputId>> = BTreeMap::new();
+    for (&id, output) in &configuration.outputs {
+        if let Some(source) = output.mirror_of {
+            groups.entry(source).or_default().extend([source, id]);
+        }
+    }
+    groups
+        .into_iter()
+        .filter_map(|(source_output, output_ids)| {
+            configuration
+                .outputs
+                .get(&source_output)
+                .is_some_and(|source| source.mirror_of.is_none())
+                .then_some(MirrorGroup {
+                    source_output,
+                    output_ids,
+                })
+        })
+        .collect()
 }
 
 /// Returns valid enabled mirror groups in deterministic source-output order.
@@ -1363,8 +1440,8 @@ pub fn plan_mirror(
             return Err(MirrorError::UnsupportedOutput(id));
         }
     }
-    for group in mirror_group_members(configuration).into_values() {
-        if !group.is_disjoint(&selected) && !group.is_subset(&selected) {
+    for group in configured_mirror_groups(configuration) {
+        if !group.output_ids.is_disjoint(&selected) && !group.output_ids.is_subset(&selected) {
             return Err(MirrorError::PartialExistingGroup);
         }
     }
@@ -1527,6 +1604,19 @@ mod tests {
     }
 
     #[test]
+    fn validation_rejects_a_disabled_xwayland_primary() {
+        let snapshot = snapshot(2);
+        let mut configuration = DisplayConfiguration::from_snapshot(&snapshot);
+        configuration.outputs.get_mut(&OutputId(2)).unwrap().enabled = false;
+        configuration.xwayland_primary = Some(OutputId(2));
+
+        assert!(
+            validate(&snapshot, &configuration)
+                .contains(&ValidationIssue::InvalidPrimary(OutputId(2)))
+        );
+    }
+
+    #[test]
     fn normalization_moves_layout_to_origin() {
         let snapshot = snapshot(2);
         let mut configuration = DisplayConfiguration::from_snapshot(&snapshot);
@@ -1548,6 +1638,43 @@ mod tests {
         assert_eq!(
             configuration.outputs[&OutputId(2)].position,
             Point { x: 1_920, y: 60 }
+        );
+    }
+
+    #[test]
+    fn normalization_preserves_a_disabled_outputs_relative_position() {
+        let snapshot = snapshot(3);
+        let mut configuration = DisplayConfiguration::from_snapshot(&snapshot);
+        configuration
+            .outputs
+            .get_mut(&OutputId(1))
+            .unwrap()
+            .position = Point { x: -1_920, y: 0 };
+        configuration
+            .outputs
+            .get_mut(&OutputId(3))
+            .unwrap()
+            .position = Point { x: 0, y: 0 };
+        configuration
+            .outputs
+            .get_mut(&OutputId(2))
+            .unwrap()
+            .position = Point { x: 1_920, y: 0 };
+        configuration.outputs.get_mut(&OutputId(3)).unwrap().enabled = false;
+
+        normalize(&mut configuration);
+
+        assert_eq!(
+            configuration.outputs[&OutputId(1)].position,
+            Point { x: 0, y: 0 }
+        );
+        assert_eq!(
+            configuration.outputs[&OutputId(3)].position,
+            Point { x: 1_920, y: 0 }
+        );
+        assert_eq!(
+            configuration.outputs[&OutputId(2)].position,
+            Point { x: 3_840, y: 0 }
         );
     }
 
@@ -1612,6 +1739,80 @@ mod tests {
             &expected,
             &wrong_independent_mode
         ));
+    }
+
+    #[test]
+    fn disabled_output_snapshot_matches_saved_unobservable_physical_properties() {
+        let mut observed = snapshot(2);
+        let output = observed.outputs.get_mut(&OutputId(2)).unwrap();
+        output.enabled = false;
+        output.current_mode = None;
+        output.position = Point { x: 0, y: 0 };
+        output.scale = Scale::default();
+        output.transform = Transform::Normal;
+        let mut expected = DisplayConfiguration::from_snapshot(&observed);
+        let output = expected.outputs.get_mut(&OutputId(2)).unwrap();
+        output.mode = Some(ModeId(2));
+        output.position = Point { x: 3_840, y: 200 };
+        output.scale = Scale::new(1_250).unwrap();
+        output.transform = Transform::Rotate90;
+
+        assert!(configuration_matches_snapshot(&expected, &observed));
+
+        let mut unexpectedly_enabled = observed.clone();
+        unexpectedly_enabled
+            .outputs
+            .get_mut(&OutputId(2))
+            .unwrap()
+            .enabled = true;
+        assert!(!configuration_matches_snapshot(
+            &expected,
+            &unexpectedly_enabled
+        ));
+
+        expected.outputs.get_mut(&OutputId(2)).unwrap().mirror_of = Some(OutputId(1));
+        assert!(!configuration_matches_snapshot(&expected, &observed));
+    }
+
+    #[test]
+    fn activation_accepts_only_the_new_displays_observed_physical_defaults() {
+        let mut baseline = snapshot(2);
+        let disabled = baseline.outputs.get_mut(&OutputId(2)).unwrap();
+        disabled.enabled = false;
+        disabled.current_mode = None;
+        let mut requested = DisplayConfiguration::from_snapshot(&baseline);
+        let activated = requested.outputs.get_mut(&OutputId(2)).unwrap();
+        activated.enabled = true;
+        activated.mode = Some(ModeId(2));
+        activated.position = Point { x: 3_840, y: 200 };
+        activated.scale = Scale::new(1_250).unwrap();
+        activated.transform = Transform::Rotate90;
+        requested.outputs.get_mut(&OutputId(1)).unwrap().scale = Scale::new(1_500).unwrap();
+
+        let mut applied = baseline.clone();
+        let activated = applied.outputs.get_mut(&OutputId(2)).unwrap();
+        activated.enabled = true;
+        activated.current_mode = Some(ModeId(1));
+        activated.position = Point { x: 1_920, y: 0 };
+        activated.scale = Scale::default();
+        activated.transform = Transform::Normal;
+
+        reconcile_activated_output_defaults(
+            &DisplayConfiguration::from_snapshot(&baseline),
+            &mut requested,
+            &applied,
+        );
+
+        let activated = &requested.outputs[&OutputId(2)];
+        assert_eq!(activated.mode, Some(ModeId(1)));
+        assert_eq!(activated.position, Point { x: 1_920, y: 0 });
+        assert_eq!(activated.scale, Scale::default());
+        assert_eq!(activated.transform, Transform::Normal);
+        assert_eq!(
+            requested.outputs[&OutputId(1)].scale,
+            Scale::new(1_500).unwrap(),
+            "unrelated requested changes must remain pending"
+        );
     }
 
     #[test]
@@ -1804,6 +2005,40 @@ mod tests {
         assert_eq!(
             move_selected_positions(&snapshot, &configuration, OutputId(3), MoveDirection::Right,),
             None
+        );
+    }
+
+    #[test]
+    fn horizontal_arrow_skips_a_disabled_output_without_moving_its_saved_slot() {
+        let snapshot = snapshot(3);
+        let mut configuration = DisplayConfiguration::from_snapshot(&snapshot);
+        configuration
+            .outputs
+            .get_mut(&OutputId(3))
+            .unwrap()
+            .position = Point { x: 1_920, y: 0 };
+        configuration
+            .outputs
+            .get_mut(&OutputId(2))
+            .unwrap()
+            .position = Point { x: 3_840, y: 0 };
+        configuration.outputs.get_mut(&OutputId(3)).unwrap().enabled = false;
+        let disabled_position = configuration.outputs[&OutputId(3)].position;
+
+        let positions =
+            move_selected_positions(&snapshot, &configuration, OutputId(1), MoveDirection::Right)
+                .unwrap();
+
+        assert_eq!(
+            positions,
+            vec![
+                (OutputId(1), Point { x: 1_920, y: 0 }),
+                (OutputId(2), Point { x: 0, y: 0 }),
+            ]
+        );
+        assert_eq!(
+            configuration.outputs[&OutputId(3)].position,
+            disabled_position
         );
     }
 
@@ -2273,6 +2508,33 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn configured_mirror_groups_retain_disabled_sources_and_targets() {
+        let snapshot = snapshot(3);
+        let mut configuration = DisplayConfiguration::from_snapshot(&snapshot);
+        configuration
+            .outputs
+            .get_mut(&OutputId(2))
+            .unwrap()
+            .mirror_of = Some(OutputId(1));
+        configuration
+            .outputs
+            .get_mut(&OutputId(3))
+            .unwrap()
+            .mirror_of = Some(OutputId(1));
+        configuration.outputs.get_mut(&OutputId(1)).unwrap().enabled = false;
+        configuration.outputs.get_mut(&OutputId(3)).unwrap().enabled = false;
+
+        assert_eq!(
+            configured_mirror_groups(&configuration),
+            vec![MirrorGroup {
+                source_output: OutputId(1),
+                output_ids: BTreeSet::from([OutputId(1), OutputId(2), OutputId(3)]),
+            }]
+        );
+        assert!(active_mirror_groups(&configuration).is_empty());
     }
 
     #[test]

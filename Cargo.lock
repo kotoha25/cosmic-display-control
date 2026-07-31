@@ -933,14 +933,19 @@ dependencies = [
 name = "cosmic-display-control"
 version = "0.1.0"
 dependencies = [
+ "ashpd 0.12.3",
  "async-trait",
  "cosmic-randr",
+ "futures-util",
  "i18n-embed",
  "i18n-embed-fl",
  "libcosmic",
  "ron",
  "rust-embed",
+ "rustix 1.1.4",
  "serde",
+ "serde_json",
+ "sha2",
  "thiserror 2.0.19",
  "tokio",
  "tracing",

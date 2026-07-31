@@ -9,8 +9,7 @@ use async_trait::async_trait;
 use tokio::sync::{Mutex, broadcast};
 
 use crate::backend::{
-    BackendError, BackendEvent, OutputBackend, TestResult, effective_generation,
-    outputs_leaving_mirror, remember_snapshot, tested_candidate_snapshot,
+    BackendError, BackendEvent, OutputBackend, TestResult, effective_generation, remember_snapshot,
 };
 use crate::domain::{
     Capability, DisplayConfiguration, DisplayMode, GlobalCapabilities, HardwareIdentity, ModeId,
@@ -59,6 +58,20 @@ pub fn snapshot(count: usize) -> ObservedSnapshot {
                     make: Some(if internal { "BOE" } else { "Acme" }.into()),
                     model: Some(format!("Fixture {}", index + 1)),
                     serial: Some(format!("FIXTURE-{}", index + 1)),
+                    edid_hash: Some(format!("EDID-{}", index + 1)),
+                    physical_size_mm: Some(PixelSize {
+                        width: 600,
+                        height: 340,
+                    }),
+                    drm_path: Some(format!(
+                        "/sys/class/drm/card0-{}",
+                        if internal {
+                            "eDP-1".to_string()
+                        } else {
+                            format!("DP-{index}")
+                        }
+                    )),
+                    dock_id: None,
                 },
                 display_name: if internal {
                     "Built-in display".into()
@@ -109,9 +122,9 @@ pub struct MockBackend {
     reject_next: Arc<Mutex<VecDeque<BackendError>>>,
     reject_apply_next: Arc<Mutex<Option<BackendError>>>,
     advance_equivalent_generation_after_test: Arc<Mutex<bool>>,
-    expose_tested_configuration_after_test: Arc<Mutex<bool>>,
     misreport_unchanged_next_apply: Arc<Mutex<bool>>,
     hide_mirror_target_properties_next_apply: Arc<Mutex<bool>>,
+    use_compositor_defaults_for_activation_next_apply: Arc<Mutex<bool>>,
 }
 
 impl MockBackend {
@@ -128,9 +141,9 @@ impl MockBackend {
             reject_next: Arc::new(Mutex::new(VecDeque::new())),
             reject_apply_next: Arc::new(Mutex::new(None)),
             advance_equivalent_generation_after_test: Arc::new(Mutex::new(false)),
-            expose_tested_configuration_after_test: Arc::new(Mutex::new(false)),
             misreport_unchanged_next_apply: Arc::new(Mutex::new(false)),
             hide_mirror_target_properties_next_apply: Arc::new(Mutex::new(false)),
+            use_compositor_defaults_for_activation_next_apply: Arc::new(Mutex::new(false)),
         }
     }
 
@@ -157,18 +170,19 @@ impl MockBackend {
         *self.advance_equivalent_generation_after_test.lock().await = true;
     }
 
-    /// Simulate a compositor that publishes the tested candidate before the
-    /// subsequent apply, invalidating the apply's original generation.
-    pub async fn expose_tested_configuration_after_test(&self) {
-        *self.expose_tested_configuration_after_test.lock().await = true;
-    }
-
     pub async fn misreport_unchanged_next_apply(&self) {
         *self.misreport_unchanged_next_apply.lock().await = true;
     }
 
     pub async fn hide_mirror_target_properties_next_apply(&self) {
         *self.hide_mirror_target_properties_next_apply.lock().await = true;
+    }
+
+    pub async fn use_compositor_defaults_for_activation_next_apply(&self) {
+        *self
+            .use_compositor_defaults_for_activation_next_apply
+            .lock()
+            .await = true;
     }
 
     pub async fn hotplug(&self, outputs: usize) {
@@ -206,10 +220,10 @@ impl OutputBackend for MockBackend {
         &self,
         transaction: TransactionId,
         generation: SnapshotGeneration,
-        configuration: DisplayConfiguration,
+        _configuration: DisplayConfiguration,
     ) -> Result<TestResult, BackendError> {
         self.maybe_reject().await?;
-        let mut current = self.snapshot.lock().await;
+        let current = self.snapshot.lock().await;
         let effective_generation = effective_generation(
             generation,
             current.generation,
@@ -217,7 +231,6 @@ impl OutputBackend for MockBackend {
         )
         .map_err(|_| BackendError::StaleGeneration)?;
         let baseline = current.clone();
-        let skips_compositor_test = !outputs_leaving_mirror(&baseline, &configuration).is_empty();
         let _ = self.events.send(BackendEvent::TestSucceeded {
             transaction,
             generation: effective_generation,
@@ -227,25 +240,6 @@ impl OutputBackend for MockBackend {
             next.generation.0 = next.generation.0.saturating_add(1);
             drop(current);
             *self.snapshot.lock().await = next.clone();
-            remember_snapshot(&mut *self.snapshot_history.lock().await, next.clone());
-            let _ = self.events.send(BackendEvent::Snapshot(next));
-        } else if std::mem::take(&mut *self.expose_tested_configuration_after_test.lock().await)
-            && !skips_compositor_test
-        {
-            for (&id, configured) in &configuration.outputs {
-                if let Some(output) = current.outputs.get_mut(&id) {
-                    output.enabled = configured.enabled;
-                    output.current_mode = configured.mode;
-                    output.position = configured.position;
-                    output.scale = configured.scale;
-                    output.transform = configured.transform;
-                    output.mirroring = configured.mirror_of;
-                    output.is_xwayland_primary = configuration.xwayland_primary == Some(id);
-                }
-            }
-            current.generation.0 = current.generation.0.saturating_add(1);
-            let next = current.clone();
-            drop(current);
             remember_snapshot(&mut *self.snapshot_history.lock().await, next.clone());
             let _ = self.events.send(BackendEvent::Snapshot(next));
         }
@@ -267,42 +261,55 @@ impl OutputBackend for MockBackend {
         }
         let mut current = self.snapshot.lock().await;
         let history = self.snapshot_history.lock().await;
-        match effective_generation(generation, current.generation, &history) {
-            Ok(_) => {}
-            Err(crate::backend::GenerationMismatch::StateChanged) => {
-                tested_candidate_snapshot(generation, current.generation, &history, &configuration)
-                    .map_err(|_| BackendError::StaleGeneration)?;
-            }
-            Err(crate::backend::GenerationMismatch::UnknownGeneration) => {
-                return Err(BackendError::StaleGeneration);
-            }
-        }
+        effective_generation(generation, current.generation, &history)
+            .map_err(|_| BackendError::StaleGeneration)?;
         drop(history);
         if std::mem::take(&mut *self.misreport_unchanged_next_apply.lock().await) {
             return Ok(current.clone());
         }
         let hide_mirror_target_properties =
             std::mem::take(&mut *self.hide_mirror_target_properties_next_apply.lock().await);
+        let use_compositor_defaults_for_activation = std::mem::take(
+            &mut *self
+                .use_compositor_defaults_for_activation_next_apply
+                .lock()
+                .await,
+        );
         for (&id, configured) in &configuration.outputs {
             let mirror_source_position = configured
                 .mirror_of
                 .and_then(|source| current.outputs.get(&source))
                 .map(|source| source.position);
             if let Some(output) = current.outputs.get_mut(&id) {
+                let activated_with_compositor_defaults = use_compositor_defaults_for_activation
+                    && !output.enabled
+                    && configured.enabled
+                    && configured.mirror_of.is_none();
                 output.enabled = configured.enabled;
-                output.current_mode =
-                    if hide_mirror_target_properties && configured.mirror_of.is_some() {
-                        None
-                    } else {
-                        configured.mode
-                    };
-                output.position = if hide_mirror_target_properties {
+                output.current_mode = if activated_with_compositor_defaults {
+                    Some(ModeId(1))
+                } else if hide_mirror_target_properties && configured.mirror_of.is_some() {
+                    None
+                } else {
+                    configured.mode
+                };
+                output.position = if activated_with_compositor_defaults {
+                    Point { x: 1_920, y: 0 }
+                } else if hide_mirror_target_properties {
                     mirror_source_position.unwrap_or(configured.position)
                 } else {
                     configured.position
                 };
-                output.scale = configured.scale;
-                output.transform = configured.transform;
+                output.scale = if activated_with_compositor_defaults {
+                    Scale::default()
+                } else {
+                    configured.scale
+                };
+                output.transform = if activated_with_compositor_defaults {
+                    Transform::Normal
+                } else {
+                    configured.transform
+                };
                 output.mirroring = configured.mirror_of;
                 output.is_xwayland_primary = configuration.xwayland_primary == Some(id);
             }

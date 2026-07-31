@@ -22,7 +22,7 @@ use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
 
 use crate::domain::{
     DisplayConfiguration, ObservedSnapshot, SnapshotGeneration, TransactionId,
-    configuration_matches_snapshot,
+    configuration_matches_snapshot, configurations_equivalent, reconcile_activated_output_defaults,
 };
 
 pub(crate) const SNAPSHOT_HISTORY_LIMIT: usize = 8;
@@ -64,11 +64,10 @@ pub enum BackendEvent {
     Disconnected,
 }
 
-/// Result of a compositor configuration test.
+/// Result of a non-mutating display configuration preflight.
 ///
-/// `baseline` is the effective compositor snapshot from immediately before the
-/// test request was submitted. It remains the authoritative rollback source
-/// even if the compositor emits transient state while processing the test.
+/// `baseline` is the effective compositor snapshot immediately before Apply.
+/// It remains the authoritative rollback source for the transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TestResult {
     pub baseline: ObservedSnapshot,
@@ -81,6 +80,11 @@ pub trait OutputBackend: Send + Sync {
 
     fn subscribe(&self) -> broadcast::Receiver<BackendEvent>;
 
+    /// Validates the generation and captures the rollback baseline without
+    /// changing compositor state.
+    ///
+    /// Implementations must not create or submit a compositor configuration,
+    /// including the output-management protocol's test request.
     async fn test(
         &self,
         transaction: TransactionId,
@@ -181,49 +185,6 @@ pub(crate) fn effective_generation(
     }
 }
 
-fn snapshots_have_same_protocol_inventory(
-    baseline: &ObservedSnapshot,
-    current: &ObservedSnapshot,
-) -> bool {
-    baseline.capabilities == current.capabilities
-        && baseline.outputs.len() == current.outputs.len()
-        && baseline.outputs.iter().all(|(id, baseline_output)| {
-            current.outputs.get(id).is_some_and(|current_output| {
-                baseline_output.id == current_output.id
-                    && baseline_output.identity == current_output.identity
-                    && baseline_output.display_name == current_output.display_name
-                    && baseline_output.kind == current_output.kind
-                    && baseline_output.kind_is_inferred == current_output.kind_is_inferred
-                    && baseline_output.modes == current_output.modes
-                    && baseline_output.capabilities == current_output.capabilities
-            })
-        })
-}
-
-pub(crate) fn tested_candidate_snapshot(
-    requested: SnapshotGeneration,
-    current: SnapshotGeneration,
-    history: &VecDeque<ObservedSnapshot>,
-    candidate: &DisplayConfiguration,
-) -> Result<ObservedSnapshot, GenerationMismatch> {
-    let baseline_snapshot = history
-        .iter()
-        .find(|snapshot| snapshot.generation == requested)
-        .ok_or(GenerationMismatch::UnknownGeneration)?;
-    let current_snapshot = history
-        .iter()
-        .rev()
-        .find(|snapshot| snapshot.generation == current)
-        .ok_or(GenerationMismatch::UnknownGeneration)?;
-    if snapshots_have_same_protocol_inventory(baseline_snapshot, current_snapshot)
-        && configuration_matches_snapshot(candidate, current_snapshot)
-    {
-        Ok(current_snapshot.clone())
-    } else {
-        Err(GenerationMismatch::StateChanged)
-    }
-}
-
 struct PendingWaylandOperation {
     transaction: TransactionId,
     generation: SnapshotGeneration,
@@ -240,10 +201,63 @@ struct PendingWaylandOperation {
 
 enum PendingWaylandPhase {
     Standard,
-    Unmirroring {
-        outputs: std::collections::BTreeSet<crate::domain::OutputId>,
+    PrimaryOnly,
+    Structural {
+        transition: StructuralTransition,
         transition_snapshot: Option<ObservedSnapshot>,
+        complete_after_transition: bool,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StructuralHeadAction {
+    ActivateIndependent,
+    LeaveMirror,
+    Disable,
+    Mirror(crate::domain::OutputId),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct StructuralTransition {
+    heads: std::collections::BTreeMap<crate::domain::OutputId, StructuralHeadAction>,
+}
+
+impl StructuralTransition {
+    fn is_empty(&self) -> bool {
+        self.heads.is_empty()
+    }
+
+    fn matches_snapshot(&self, snapshot: &ObservedSnapshot) -> bool {
+        self.heads.iter().all(|(id, action)| {
+            snapshot.outputs.get(id).is_some_and(|output| match action {
+                StructuralHeadAction::ActivateIndependent | StructuralHeadAction::LeaveMirror => {
+                    output.enabled && output.mirroring.is_none()
+                }
+                StructuralHeadAction::Disable => !output.enabled,
+                StructuralHeadAction::Mirror(source) => {
+                    output.enabled && output.mirroring == Some(*source)
+                }
+            })
+        })
+    }
+
+    fn is_enablement_only(&self) -> bool {
+        !self.heads.is_empty()
+            && self.heads.values().all(|action| {
+                matches!(
+                    action,
+                    StructuralHeadAction::ActivateIndependent | StructuralHeadAction::Disable
+                )
+            })
+    }
+
+    fn is_mirror_only(&self) -> bool {
+        !self.heads.is_empty()
+            && self
+                .heads
+                .values()
+                .all(|action| matches!(action, StructuralHeadAction::Mirror(_)))
+    }
 }
 
 enum PendingWaylandReply {
@@ -268,32 +282,30 @@ impl PendingWaylandOperation {
     fn phase_name(&self) -> &'static str {
         match &self.phase {
             PendingWaylandPhase::Standard => "standard",
-            PendingWaylandPhase::Unmirroring { .. } => "unmirroring",
+            PendingWaylandPhase::PrimaryOnly => "primary-only",
+            PendingWaylandPhase::Structural { .. } => "structural",
         }
     }
 
     fn is_ready(&self) -> bool {
-        matches!(self.phase, PendingWaylandPhase::Standard)
-            && self.protocol_succeeded
+        matches!(
+            self.phase,
+            PendingWaylandPhase::Standard | PendingWaylandPhase::PrimaryOnly
+        ) && self.protocol_succeeded
             && (matches!(self.operation, WaylandOperation::Test)
                 || self.observed_snapshot.is_some())
     }
 
     fn observe_snapshot(&mut self, snapshot: ObservedSnapshot) {
         match &mut self.phase {
-            PendingWaylandPhase::Unmirroring {
-                outputs,
+            PendingWaylandPhase::Structural {
+                transition,
                 transition_snapshot,
-            } if outputs.iter().all(|id| {
-                snapshot
-                    .outputs
-                    .get(id)
-                    .is_some_and(|output| output.enabled && output.mirroring.is_none())
-            }) =>
-            {
+                ..
+            } if transition.matches_snapshot(&snapshot) => {
                 *transition_snapshot = Some(snapshot);
             }
-            PendingWaylandPhase::Standard
+            PendingWaylandPhase::Standard | PendingWaylandPhase::PrimaryOnly
                 if matches!(
                     self.operation,
                     WaylandOperation::Apply | WaylandOperation::Restore
@@ -483,7 +495,7 @@ fn run_wayland_worker(
                                             if let Some(operation) = pending.as_mut() {
                                                 operation.observe_snapshot(new_snapshot);
                                             }
-                                            if let Err(error) = advance_unmirror_operation(
+                                            if let Err(error) = advance_structural_operation(
                                                 &mut context,
                                                 pending.as_mut(),
                                             ) {
@@ -527,7 +539,7 @@ fn run_wayland_worker(
                                             }
                                             operation.protocol_succeeded = true;
                                         }
-                                        if let Err(error) = advance_unmirror_operation(
+                                        if let Err(error) = advance_structural_operation(
                                             &mut context,
                                             pending.as_mut(),
                                         ) {
@@ -736,6 +748,7 @@ fn map_context(
         };
         let scale = Scale::new((head.scale * 1_000.0).round().clamp(500.0, 4_000.0) as u16)
             .unwrap_or_default();
+        let hardware = crate::hardware::probe(&connector);
         outputs.insert(
             id,
             ObservedOutput {
@@ -745,6 +758,14 @@ fn map_context(
                     make: (!head.make.is_empty()).then(|| head.make.clone()),
                     model: (!head.model.is_empty()).then(|| head.model.clone()),
                     serial: (!head.serial_number.is_empty()).then(|| head.serial_number.clone()),
+                    edid_hash: hardware.edid_hash,
+                    physical_size_mm: (head.physical_width > 0 && head.physical_height > 0)
+                        .then_some(PixelSize {
+                            width: head.physical_width as u32,
+                            height: head.physical_height as u32,
+                        }),
+                    drm_path: hardware.drm_path,
+                    dock_id: hardware.dock_id,
                 },
                 display_name: if head.description.is_empty() {
                     connector
@@ -771,7 +792,7 @@ fn map_context(
                     configuration: Capability::Supported(()),
                     fractional_scale: Capability::Degraded(
                         (),
-                        "accepted scales are verified by compositor test",
+                        "fractional scales are applied conservatively and confirmed from compositor state",
                     ),
                     explicit_mirroring: if context.cosmic_output_manager.is_some() {
                         Capability::Supported(())
@@ -851,38 +872,9 @@ fn submit_wayland_command(
             PendingWaylandReply::Apply(reply),
         ),
     };
-    let (effective_generation, provisional_observed_snapshot) =
+    let effective_generation =
         match effective_generation(generation, current_generation, snapshot_history) {
-            Ok(effective_generation) => (effective_generation, None),
-            Err(GenerationMismatch::StateChanged)
-                if matches!(operation, WaylandOperation::Apply) =>
-            {
-                match tested_candidate_snapshot(
-                    generation,
-                    current_generation,
-                    snapshot_history,
-                    &configuration,
-                ) {
-                    Ok(snapshot) => {
-                        tracing::debug!(
-                            requested_generation = generation.0,
-                            provisional_generation = current_generation.0,
-                            "accepted tested candidate while preserving its pre-test baseline"
-                        );
-                        (generation, Some(snapshot))
-                    }
-                    Err(reason) => {
-                        tracing::warn!(
-                            requested_generation = generation.0,
-                            current_generation = current_generation.0,
-                            ?reason,
-                            "rejected stale display transaction"
-                        );
-                        reply.send_error(BackendError::StaleGeneration);
-                        return None;
-                    }
-                }
-            }
+            Ok(effective_generation) => effective_generation,
             Err(reason) => {
                 tracing::warn!(
                     requested_generation = generation.0,
@@ -911,12 +903,11 @@ fn submit_wayland_command(
         return None;
     };
     let xwayland_primary = configuration.xwayland_primary;
-    let leaving_mirror = outputs_leaving_mirror(&baseline_snapshot, &configuration);
-    if matches!(operation, WaylandOperation::Test) && !leaving_mirror.is_empty() {
+    if matches!(operation, WaylandOperation::Test) {
         tracing::debug!(
             ?transaction,
-            outputs = ?leaving_mirror,
-            "skipping compositor test for explicit unmirror transition"
+            generation = baseline_snapshot.generation.0,
+            "completed non-mutating display preflight without compositor test"
         );
         return Some(PendingWaylandOperation {
             transaction,
@@ -932,21 +923,118 @@ fn submit_wayland_command(
             deadline: tokio::time::Instant::now() + WAYLAND_TRANSACTION_TIMEOUT,
         });
     }
-    let protocol = if leaving_mirror.is_empty() {
+    if configuration_already_satisfied(&configuration, &baseline_snapshot) {
+        tracing::debug!(
+            ?transaction,
+            ?operation,
+            generation = baseline_snapshot.generation.0,
+            "display transaction already matches the compositor state"
+        );
+        return Some(PendingWaylandOperation {
+            transaction,
+            generation: effective_generation,
+            operation,
+            xwayland_primary,
+            expected_configuration: configuration,
+            baseline_snapshot: baseline_snapshot.clone(),
+            reply,
+            phase: PendingWaylandPhase::Standard,
+            protocol_succeeded: true,
+            observed_snapshot: matches!(
+                operation,
+                WaylandOperation::Apply | WaylandOperation::Restore
+            )
+            .then_some(baseline_snapshot),
+            deadline: tokio::time::Instant::now() + WAYLAND_TRANSACTION_TIMEOUT,
+        });
+    }
+    if output_configuration_already_satisfied(&configuration, &baseline_snapshot) {
+        let primary_change =
+            xwayland_primary_change_required(current_xwayland_primary(context), xwayland_primary);
+        if !primary_change {
+            tracing::debug!(
+                ?transaction,
+                ?operation,
+                generation = baseline_snapshot.generation.0,
+                "display transaction has no output protocol actions"
+            );
+            return Some(PendingWaylandOperation {
+                transaction,
+                generation: effective_generation,
+                operation,
+                xwayland_primary,
+                expected_configuration: configuration,
+                baseline_snapshot: baseline_snapshot.clone(),
+                reply,
+                phase: PendingWaylandPhase::Standard,
+                protocol_succeeded: true,
+                observed_snapshot: Some(baseline_snapshot),
+                deadline: tokio::time::Instant::now() + WAYLAND_TRANSACTION_TIMEOUT,
+            });
+        }
+        let observed_snapshot = match set_xwayland_primary_if_changed(context, xwayland_primary) {
+            Ok(true) => {
+                tracing::debug!(
+                    ?transaction,
+                    ?operation,
+                    primary = ?xwayland_primary,
+                    "submitted XWayland primary-only transaction"
+                );
+                None
+            }
+            Ok(false) => {
+                tracing::debug!(
+                    ?transaction,
+                    ?operation,
+                    primary = ?xwayland_primary,
+                    "XWayland primary request already matches the live protocol context"
+                );
+                match map_context(context, baseline_snapshot.generation) {
+                    Ok(snapshot) if configuration_matches_snapshot(&configuration, &snapshot) => {
+                        Some(snapshot)
+                    }
+                    Ok(_) => {
+                        reply.send_error(BackendError::InvalidData(
+                            "live XWayland primary state did not match the requested output".into(),
+                        ));
+                        return None;
+                    }
+                    Err(error) => {
+                        reply.send_error(error);
+                        return None;
+                    }
+                }
+            }
+            Err(error) => {
+                reply.send_error(error);
+                return None;
+            }
+        };
+        return Some(PendingWaylandOperation {
+            transaction,
+            generation: effective_generation,
+            operation,
+            xwayland_primary,
+            expected_configuration: configuration,
+            baseline_snapshot,
+            reply,
+            phase: PendingWaylandPhase::PrimaryOnly,
+            protocol_succeeded: true,
+            observed_snapshot,
+            deadline: tokio::time::Instant::now() + WAYLAND_TRANSACTION_TIMEOUT,
+        });
+    }
+    let structural = structural_transition(&baseline_snapshot, &configuration);
+    let complete_after_transition =
+        is_pure_structural_transition(&baseline_snapshot, &configuration, &structural);
+    let protocol = if structural.is_empty() {
         build_protocol_configuration(context, &baseline_snapshot, &configuration)
     } else {
-        build_unmirror_configuration(context, &leaving_mirror)
+        build_structural_configuration(context, &structural)
     };
     match protocol {
         Ok(protocol) => {
-            match operation {
-                WaylandOperation::Test => {
-                    protocol.test();
-                }
-                WaylandOperation::Apply | WaylandOperation::Restore => {
-                    protocol.apply();
-                }
-            }
+            protocol.apply();
             tracing::debug!(?transaction, ?operation, "submitted display transaction");
             Some(PendingWaylandOperation {
                 transaction,
@@ -956,21 +1044,22 @@ fn submit_wayland_command(
                 expected_configuration: configuration,
                 baseline_snapshot,
                 reply,
-                phase: if leaving_mirror.is_empty() {
+                phase: if structural.is_empty() {
                     PendingWaylandPhase::Standard
                 } else {
                     tracing::debug!(
                         ?transaction,
-                        outputs = ?leaving_mirror,
-                        "submitted minimal explicit unmirror transition"
+                        heads = ?structural.heads,
+                        "submitted minimal structural output transition"
                     );
-                    PendingWaylandPhase::Unmirroring {
-                        outputs: leaving_mirror,
+                    PendingWaylandPhase::Structural {
+                        transition: structural,
                         transition_snapshot: None,
+                        complete_after_transition,
                     }
                 },
                 protocol_succeeded: false,
-                observed_snapshot: provisional_observed_snapshot,
+                observed_snapshot: None,
                 deadline: tokio::time::Instant::now() + WAYLAND_TRANSACTION_TIMEOUT,
             })
         }
@@ -986,27 +1075,148 @@ fn submit_wayland_command(
     }
 }
 
-pub(crate) fn outputs_leaving_mirror(
-    baseline_snapshot: &ObservedSnapshot,
+fn configuration_already_satisfied(
     configuration: &DisplayConfiguration,
-) -> std::collections::BTreeSet<crate::domain::OutputId> {
-    baseline_snapshot
-        .outputs
-        .iter()
-        .filter_map(|(&id, previous)| {
-            let configured = configuration.outputs.get(&id)?;
-            (previous.enabled
-                && previous.mirroring.is_some()
-                && configured.enabled
-                && configured.mirror_of.is_none())
-            .then_some(id)
-        })
-        .collect()
+    snapshot: &ObservedSnapshot,
+) -> bool {
+    configuration_matches_snapshot(configuration, snapshot)
 }
 
-fn build_unmirror_configuration(
+fn output_configuration_already_satisfied(
+    configuration: &DisplayConfiguration,
+    snapshot: &ObservedSnapshot,
+) -> bool {
+    let observed = DisplayConfiguration::from_snapshot(snapshot);
+    configuration.outputs.len() == observed.outputs.len()
+        && configuration.outputs.iter().all(|(id, configured)| {
+            observed.outputs.get(id).is_some_and(|previous| {
+                protocol_head_action(previous, configured) == ProtocolHeadAction::Unchanged
+            })
+        })
+}
+
+fn structural_transition(
+    baseline_snapshot: &ObservedSnapshot,
+    configuration: &DisplayConfiguration,
+) -> StructuralTransition {
+    let mut transition = StructuralTransition::default();
+    for (&id, previous) in &baseline_snapshot.outputs {
+        let Some(configured) = configuration.outputs.get(&id) else {
+            continue;
+        };
+        let action = if previous.enabled != configured.enabled {
+            if !configured.enabled {
+                Some(StructuralHeadAction::Disable)
+            } else if let Some(source) = configured.mirror_of {
+                Some(StructuralHeadAction::Mirror(source))
+            } else {
+                Some(StructuralHeadAction::ActivateIndependent)
+            }
+        } else if previous.enabled && previous.mirroring != configured.mirror_of {
+            Some(match configured.mirror_of {
+                Some(source) => StructuralHeadAction::Mirror(source),
+                None => StructuralHeadAction::LeaveMirror,
+            })
+        } else {
+            None
+        };
+        if let Some(action) = action {
+            transition.heads.insert(id, action);
+        }
+    }
+    transition
+}
+
+fn is_pure_structural_transition(
+    baseline_snapshot: &ObservedSnapshot,
+    configuration: &DisplayConfiguration,
+    transition: &StructuralTransition,
+) -> bool {
+    is_pure_enablement_transition(baseline_snapshot, configuration, transition)
+        || is_pure_mirror_transition(baseline_snapshot, configuration, transition)
+}
+
+fn is_pure_enablement_transition(
+    baseline_snapshot: &ObservedSnapshot,
+    configuration: &DisplayConfiguration,
+    transition: &StructuralTransition,
+) -> bool {
+    if !transition.is_enablement_only()
+        || baseline_snapshot.outputs.len() != configuration.outputs.len()
+    {
+        return false;
+    }
+    let baseline = DisplayConfiguration::from_snapshot(baseline_snapshot);
+    if baseline.xwayland_primary != configuration.xwayland_primary {
+        return false;
+    }
+    let mut previous = baseline;
+    let mut without_enablement = configuration.clone();
+    for id in transition.heads.keys() {
+        if previous.outputs.remove(id).is_none() {
+            return false;
+        }
+        without_enablement.outputs.remove(id);
+    }
+    for (&id, configured) in &without_enablement.outputs {
+        let Some(observed) = previous.outputs.get_mut(&id) else {
+            return false;
+        };
+        if (!configured.enabled && !observed.enabled)
+            || (configured.enabled
+                && observed.enabled
+                && configured.mirror_of.is_some()
+                && configured.mirror_of == observed.mirror_of)
+        {
+            observed.mode = configured.mode;
+            observed.position = configured.position;
+            observed.scale = configured.scale;
+            observed.transform = configured.transform;
+        }
+    }
+    configurations_equivalent(&without_enablement, &previous)
+}
+
+fn is_pure_mirror_transition(
+    baseline_snapshot: &ObservedSnapshot,
+    configuration: &DisplayConfiguration,
+    transition: &StructuralTransition,
+) -> bool {
+    if !transition.is_mirror_only()
+        || baseline_snapshot.outputs.len() != configuration.outputs.len()
+    {
+        return false;
+    }
+    let mut previous = DisplayConfiguration::from_snapshot(baseline_snapshot);
+    if previous.xwayland_primary != configuration.xwayland_primary {
+        return false;
+    }
+    for (&id, action) in &transition.heads {
+        let StructuralHeadAction::Mirror(source) = action else {
+            return false;
+        };
+        let Some(observed) = previous.outputs.get_mut(&id) else {
+            return false;
+        };
+        let Some(configured) = configuration.outputs.get(&id) else {
+            return false;
+        };
+        // Mirror membership is the only physical state changed by the minimal
+        // operation. The target's independent properties remain stored in the
+        // draft even when the compositor hides them while mirroring.
+        observed.enabled = true;
+        observed.mirror_of = Some(*source);
+        observed.mode = configured.mode;
+        observed.position = configured.position;
+        observed.scale = configured.scale;
+        observed.transform = configured.transform;
+    }
+    configurations_equivalent(configuration, &previous)
+}
+
+fn build_structural_configuration(
     context: &mut cosmic_randr::Context,
-    outputs: &std::collections::BTreeSet<crate::domain::OutputId>,
+    transition: &StructuralTransition,
 ) -> Result<cosmic_randr::context::Configuration, BackendError> {
     let mut heads: Vec<_> = context.output_heads.values().collect();
     heads.sort_by(|left, right| left.name.cmp(&right.name));
@@ -1016,45 +1226,90 @@ fn build_unmirror_configuration(
         .map(|(index, head)| (crate::domain::OutputId(index as u64 + 1), head.name.clone()))
         .collect();
     let mut protocol = context.create_output_config();
-    for id in outputs {
+    for (id, action) in &transition.heads {
         let name = names.get(id).ok_or(BackendError::StaleGeneration)?;
-        tracing::debug!(output = %name, "enabling former mirror target without physical properties");
-        protocol
-            .enable_head(name, None)
-            .map_err(|error| BackendError::InvalidData(error.to_string()))?;
+        match action {
+            StructuralHeadAction::ActivateIndependent | StructuralHeadAction::LeaveMirror => {
+                tracing::debug!(
+                    output = %name,
+                    "enabling output without physical properties"
+                );
+                protocol
+                    .enable_head(name, None)
+                    .map_err(|error| BackendError::InvalidData(error.to_string()))?;
+            }
+            StructuralHeadAction::Disable => {
+                tracing::debug!(output = %name, "disabling output in minimal transition");
+                protocol
+                    .disable_head(name)
+                    .map_err(|error| BackendError::InvalidData(error.to_string()))?;
+            }
+            StructuralHeadAction::Mirror(source) => {
+                let source_name = names.get(source).ok_or(BackendError::StaleGeneration)?;
+                tracing::debug!(
+                    output = %name,
+                    mirror_source = %source_name,
+                    "enabling mirrored output without physical properties"
+                );
+                protocol
+                    .mirror_head(name, source_name, None)
+                    .map_err(|error| BackendError::InvalidData(error.to_string()))?;
+            }
+        }
     }
     Ok(protocol)
 }
 
-fn advance_unmirror_operation(
+fn advance_structural_operation(
     context: &mut cosmic_randr::Context,
     pending: Option<&mut PendingWaylandOperation>,
 ) -> Result<(), BackendError> {
     let Some(pending) = pending else {
         return Ok(());
     };
-    let PendingWaylandPhase::Unmirroring {
-        transition_snapshot,
-        ..
-    } = &mut pending.phase
-    else {
-        return Ok(());
+    let (snapshot, transition, complete_after_transition) = {
+        let PendingWaylandPhase::Structural {
+            transition,
+            transition_snapshot,
+            complete_after_transition,
+        } = &mut pending.phase
+        else {
+            return Ok(());
+        };
+        if !pending.protocol_succeeded {
+            return Ok(());
+        }
+        let Some(snapshot) = transition_snapshot.take() else {
+            return Ok(());
+        };
+        (snapshot, transition.clone(), *complete_after_transition)
     };
-    if !pending.protocol_succeeded {
-        return Ok(());
-    }
-    let Some(snapshot) = transition_snapshot.take() else {
-        return Ok(());
-    };
+    let baseline_configuration = DisplayConfiguration::from_snapshot(&pending.baseline_snapshot);
+    reconcile_activated_output_defaults(
+        &baseline_configuration,
+        &mut pending.expected_configuration,
+        &snapshot,
+    );
     if configuration_matches_snapshot(&pending.expected_configuration, &snapshot) {
         tracing::debug!(
             ?pending.transaction,
             generation = snapshot.generation.0,
-            "minimal unmirror transition already matches the requested layout"
+            "minimal structural transition already matches the requested layout"
         );
         pending.phase = PendingWaylandPhase::Standard;
         pending.observed_snapshot = Some(snapshot);
         return Ok(());
+    }
+    if complete_after_transition {
+        tracing::warn!(
+            ?pending.transaction,
+            generation = snapshot.generation.0,
+            heads = ?transition.heads,
+            "refusing final display settings after pure structural transition"
+        );
+        return Err(BackendError::InvalidData(
+            "pure structural transition produced an unexpected output delta".into(),
+        ));
     }
 
     let protocol =
@@ -1066,7 +1321,7 @@ fn advance_unmirror_operation(
     tracing::debug!(
         ?pending.transaction,
         generation = snapshot.generation.0,
-        "submitted final independent display settings after unmirror"
+        "submitted final display settings after structural transition"
     );
     pending.phase = PendingWaylandPhase::Standard;
     pending.protocol_succeeded = false;
@@ -1088,6 +1343,13 @@ fn complete_pending_if_ready(
     let Some(pending) = pending.take() else {
         return;
     };
+    if matches!(pending.phase, PendingWaylandPhase::PrimaryOnly) {
+        tracing::debug!(
+            transaction = ?pending.transaction,
+            primary = ?pending.xwayland_primary,
+            "confirmed XWayland primary output"
+        );
+    }
     match (pending.operation, pending.reply) {
         (WaylandOperation::Test, PendingWaylandReply::Test(reply)) => {
             let _ = events.send(BackendEvent::TestSucceeded {
@@ -1455,11 +1717,13 @@ impl OutputBackend for WaylandBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::{Capability, ModeId, OutputId, Point, Scale, Transform};
+    use crate::domain::{
+        Capability, ModeId, OutputConfiguration, OutputId, Point, Scale, Transform,
+    };
     use crate::test_support::snapshot;
 
     fn pending(operation: WaylandOperation) -> PendingWaylandOperation {
-        let observed = snapshot(1);
+        let observed = snapshot(2);
         let expected_configuration = DisplayConfiguration::from_snapshot(&observed);
         let reply = match operation {
             WaylandOperation::Test => {
@@ -1487,7 +1751,7 @@ mod tests {
     }
 
     #[test]
-    fn test_operation_requires_the_protocol_response() {
+    fn preflight_completes_after_local_validation() {
         let mut pending = pending(WaylandOperation::Test);
         assert!(!pending.is_ready());
         pending.protocol_succeeded = true;
@@ -1504,7 +1768,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_with_a_provisional_candidate_completes_on_protocol_success() {
+    fn apply_completes_when_matching_snapshot_precedes_protocol_success() {
         let mut pending = pending(WaylandOperation::Apply);
         pending.observed_snapshot = Some(snapshot(1));
 
@@ -1514,11 +1778,17 @@ mod tests {
     }
 
     #[test]
-    fn unmirror_phase_waits_for_an_independent_snapshot_and_protocol_success() {
+    fn structural_phase_waits_for_an_independent_snapshot_and_protocol_success() {
         let mut pending = pending(WaylandOperation::Apply);
-        pending.phase = PendingWaylandPhase::Unmirroring {
-            outputs: std::collections::BTreeSet::from([OutputId(1)]),
+        pending.phase = PendingWaylandPhase::Structural {
+            transition: StructuralTransition {
+                heads: std::collections::BTreeMap::from([(
+                    OutputId(1),
+                    StructuralHeadAction::LeaveMirror,
+                )]),
+            },
             transition_snapshot: None,
+            complete_after_transition: false,
         };
         let mut still_mirrored = snapshot(1);
         still_mirrored
@@ -1532,7 +1802,7 @@ mod tests {
         assert!(!pending.is_ready());
         assert!(matches!(
             pending.phase,
-            PendingWaylandPhase::Unmirroring {
+            PendingWaylandPhase::Structural {
                 transition_snapshot: None,
                 ..
             }
@@ -1541,7 +1811,7 @@ mod tests {
         pending.observe_snapshot(snapshot(1));
         assert!(matches!(
             pending.phase,
-            PendingWaylandPhase::Unmirroring {
+            PendingWaylandPhase::Structural {
                 transition_snapshot: Some(_),
                 ..
             }
@@ -1592,6 +1862,84 @@ mod tests {
 
         assert!(pending.is_ready());
         assert_eq!(pending.observed_snapshot, Some(observed));
+    }
+
+    #[test]
+    fn primary_only_phase_waits_for_the_requested_primary_snapshot() {
+        let mut pending = pending(WaylandOperation::Restore);
+        let observed = snapshot(2);
+        pending.expected_configuration = DisplayConfiguration::from_snapshot(&observed);
+        pending.baseline_snapshot = observed.clone();
+        pending.phase = PendingWaylandPhase::PrimaryOnly;
+        pending.protocol_succeeded = true;
+        pending.expected_configuration.xwayland_primary = Some(OutputId(2));
+
+        pending.observe_snapshot(observed);
+        assert!(!pending.is_ready());
+        assert_eq!(pending.phase_name(), "primary-only");
+
+        let mut confirmed = snapshot(2);
+        confirmed
+            .outputs
+            .get_mut(&OutputId(1))
+            .unwrap()
+            .is_xwayland_primary = false;
+        confirmed
+            .outputs
+            .get_mut(&OutputId(2))
+            .unwrap()
+            .is_xwayland_primary = true;
+        pending.observe_snapshot(confirmed.clone());
+
+        assert!(pending.is_ready());
+        assert_eq!(pending.observed_snapshot, Some(confirmed));
+    }
+
+    #[test]
+    fn no_op_detection_accepts_equivalent_layouts_but_not_a_primary_change() {
+        let observed = snapshot(2);
+        let mut configuration = DisplayConfiguration::from_snapshot(&observed);
+
+        assert!(configuration_already_satisfied(&configuration, &observed));
+        for output in configuration.outputs.values_mut() {
+            output.position.x += 500;
+            output.position.y += 700;
+        }
+        assert!(configuration_already_satisfied(&configuration, &observed));
+
+        configuration = DisplayConfiguration::from_snapshot(&observed);
+        configuration.xwayland_primary = Some(OutputId(2));
+        assert!(!configuration_already_satisfied(&configuration, &observed));
+        assert!(
+            output_configuration_already_satisfied(&configuration, &observed),
+            "changing only XWayland primary must not create an output configuration"
+        );
+    }
+
+    #[test]
+    fn disabled_saved_properties_do_not_create_output_protocol_actions() {
+        let mut observed = snapshot(2);
+        let output = observed.outputs.get_mut(&OutputId(2)).unwrap();
+        output.enabled = false;
+        output.current_mode = None;
+        let mut configuration = DisplayConfiguration::from_snapshot(&observed);
+        let output = configuration.outputs.get_mut(&OutputId(2)).unwrap();
+        output.mode = Some(ModeId(2));
+        output.position = Point { x: 3_840, y: 200 };
+        output.scale = Scale::new(1_250).unwrap();
+        output.transform = Transform::Rotate90;
+
+        assert!(output_configuration_already_satisfied(
+            &configuration,
+            &observed
+        ));
+        assert_eq!(
+            protocol_head_action(
+                &DisplayConfiguration::from_snapshot(&observed).outputs[&OutputId(2)],
+                &configuration.outputs[&OutputId(2)]
+            ),
+            ProtocolHeadAction::Unchanged
+        );
     }
 
     #[test]
@@ -1688,7 +2036,7 @@ mod tests {
     }
 
     #[test]
-    fn leaving_mirror_group_is_detected_for_the_minimal_transition() {
+    fn leaving_mirror_group_is_detected_for_the_structural_transition() {
         let observed = snapshot(2);
         let candidate = DisplayConfiguration::from_snapshot(&observed);
         let mut mirrored_snapshot = observed;
@@ -1699,31 +2047,350 @@ mod tests {
             .mirroring = Some(OutputId(1));
 
         assert_eq!(
-            outputs_leaving_mirror(&mirrored_snapshot, &candidate),
-            std::collections::BTreeSet::from([OutputId(2)])
+            structural_transition(&mirrored_snapshot, &candidate).heads,
+            std::collections::BTreeMap::from([(OutputId(2), StructuralHeadAction::LeaveMirror,)])
         );
     }
 
     #[test]
-    fn real_mode_change_emits_only_mode_properties() {
-        let observed = snapshot(1);
-        let baseline = DisplayConfiguration::from_snapshot(&observed);
-        let mut candidate = baseline.clone();
-        candidate.outputs.get_mut(&OutputId(1)).unwrap().mode = Some(ModeId(2));
+    fn entering_and_switching_mirror_source_are_structural_transitions() {
+        let observed = snapshot(3);
+        let mut enter = DisplayConfiguration::from_snapshot(&observed);
+        enter.outputs.get_mut(&OutputId(2)).unwrap().mirror_of = Some(OutputId(1));
+        let enter_transition = structural_transition(&observed, &enter);
+
+        assert_eq!(
+            enter_transition.heads,
+            std::collections::BTreeMap::from([(
+                OutputId(2),
+                StructuralHeadAction::Mirror(OutputId(1)),
+            )])
+        );
+        assert!(is_pure_structural_transition(
+            &observed,
+            &enter,
+            &enter_transition
+        ));
+
+        let mut mirrored = observed;
+        mirrored.outputs.get_mut(&OutputId(2)).unwrap().mirroring = Some(OutputId(1));
+        let mut switch = DisplayConfiguration::from_snapshot(&mirrored);
+        switch.outputs.get_mut(&OutputId(2)).unwrap().mirror_of = Some(OutputId(3));
+        let switch_transition = structural_transition(&mirrored, &switch);
+
+        assert_eq!(
+            switch_transition.heads,
+            std::collections::BTreeMap::from([(
+                OutputId(2),
+                StructuralHeadAction::Mirror(OutputId(3)),
+            )])
+        );
+        assert!(is_pure_structural_transition(
+            &mirrored,
+            &switch,
+            &switch_transition
+        ));
+    }
+
+    #[test]
+    fn mirror_transition_with_an_unrelated_delta_requires_a_final_phase() {
+        let observed = snapshot(3);
+        let mut candidate = DisplayConfiguration::from_snapshot(&observed);
+        candidate.outputs.get_mut(&OutputId(2)).unwrap().mirror_of = Some(OutputId(1));
+        candidate.outputs.get_mut(&OutputId(3)).unwrap().scale = Scale::new(1_250).unwrap();
+        let transition = structural_transition(&observed, &candidate);
+
+        assert!(!is_pure_structural_transition(
+            &observed,
+            &candidate,
+            &transition
+        ));
+    }
+
+    #[test]
+    fn structural_transition_detects_disable_and_enable_in_extended_layouts() {
+        let observed = snapshot(2);
+        let mut disable = DisplayConfiguration::from_snapshot(&observed);
+        disable.outputs.get_mut(&OutputId(2)).unwrap().enabled = false;
+        assert_eq!(
+            structural_transition(&observed, &disable).heads,
+            std::collections::BTreeMap::from([(OutputId(2), StructuralHeadAction::Disable,)])
+        );
+
+        let mut disabled = observed;
+        let output = disabled.outputs.get_mut(&OutputId(2)).unwrap();
+        output.enabled = false;
+        output.current_mode = None;
+        let mut enable = DisplayConfiguration::from_snapshot(&disabled);
+        let configured = enable.outputs.get_mut(&OutputId(2)).unwrap();
+        configured.enabled = true;
+        configured.mode = Some(ModeId(1));
+        assert_eq!(
+            structural_transition(&disabled, &enable).heads,
+            std::collections::BTreeMap::from([(
+                OutputId(2),
+                StructuralHeadAction::ActivateIndependent,
+            )])
+        );
+    }
+
+    #[test]
+    fn pure_enablement_transition_excludes_unrelated_output_changes() {
+        let observed = snapshot(3);
+        let mut disable = DisplayConfiguration::from_snapshot(&observed);
+        disable.outputs.get_mut(&OutputId(3)).unwrap().enabled = false;
+        let transition = structural_transition(&observed, &disable);
+
+        assert!(is_pure_enablement_transition(
+            &observed,
+            &disable,
+            &transition
+        ));
+
+        disable.outputs.get_mut(&OutputId(2)).unwrap().scale = Scale::new(1_250).unwrap();
+        assert!(!is_pure_enablement_transition(
+            &observed,
+            &disable,
+            &transition
+        ));
+    }
+
+    #[test]
+    fn pure_enablement_transition_excludes_primary_changes() {
+        let observed = snapshot(2);
+        let mut disable = DisplayConfiguration::from_snapshot(&observed);
+        disable.outputs.get_mut(&OutputId(2)).unwrap().enabled = false;
+        disable.xwayland_primary = match disable.xwayland_primary {
+            Some(_) => None,
+            None => Some(OutputId(1)),
+        };
+        let transition = structural_transition(&observed, &disable);
+
+        assert!(!is_pure_enablement_transition(
+            &observed,
+            &disable,
+            &transition
+        ));
+    }
+
+    #[test]
+    fn pure_disable_accepts_global_translation_of_remaining_outputs() {
+        let observed = snapshot(3);
+        let mut disable = DisplayConfiguration::from_snapshot(&observed);
+        disable.outputs.get_mut(&OutputId(1)).unwrap().enabled = false;
+        disable.outputs.get_mut(&OutputId(2)).unwrap().position.x -= 1_920;
+        disable.outputs.get_mut(&OutputId(3)).unwrap().position.x -= 1_920;
+        let transition = structural_transition(&observed, &disable);
+
+        assert!(is_pure_enablement_transition(
+            &observed,
+            &disable,
+            &transition
+        ));
+    }
+
+    #[test]
+    fn reactivating_an_output_with_hidden_properties_is_pure_enablement() {
+        let mut observed = snapshot(3);
+        let hidden = observed.outputs.get_mut(&OutputId(3)).unwrap();
+        hidden.enabled = false;
+        hidden.current_mode = None;
+        let mut enable = DisplayConfiguration::from_snapshot(&observed);
+        let configured = enable.outputs.get_mut(&OutputId(3)).unwrap();
+        configured.enabled = true;
+        configured.mode = Some(ModeId(2));
+        configured.position = Point { x: 5_760, y: 240 };
+        configured.scale = Scale::new(1_250).unwrap();
+        configured.transform = Transform::Rotate90;
+        let transition = structural_transition(&observed, &enable);
+
+        assert!(is_pure_enablement_transition(
+            &observed,
+            &enable,
+            &transition
+        ));
+    }
+
+    #[test]
+    fn structural_transition_combines_unmirror_and_disable_without_duplicates() {
+        let mut observed = snapshot(3);
+        observed.outputs.get_mut(&OutputId(2)).unwrap().mirroring = Some(OutputId(1));
+        let mut candidate = DisplayConfiguration::from_snapshot(&observed);
+        candidate.outputs.get_mut(&OutputId(2)).unwrap().mirror_of = None;
+        candidate.outputs.get_mut(&OutputId(3)).unwrap().enabled = false;
+
+        assert_eq!(
+            structural_transition(&observed, &candidate).heads,
+            std::collections::BTreeMap::from([
+                (OutputId(2), StructuralHeadAction::LeaveMirror),
+                (OutputId(3), StructuralHeadAction::Disable),
+            ])
+        );
+    }
+
+    #[test]
+    fn structural_transition_enables_a_disabled_output_directly_as_a_mirror() {
+        let mut disabled = snapshot(2);
+        let output = disabled.outputs.get_mut(&OutputId(2)).unwrap();
+        output.enabled = false;
+        output.current_mode = None;
+        let mut candidate = DisplayConfiguration::from_snapshot(&disabled);
+        let configured = candidate.outputs.get_mut(&OutputId(2)).unwrap();
+        configured.enabled = true;
+        configured.mirror_of = Some(OutputId(1));
+
+        assert_eq!(
+            structural_transition(&disabled, &candidate).heads,
+            std::collections::BTreeMap::from([(
+                OutputId(2),
+                StructuralHeadAction::Mirror(OutputId(1)),
+            )])
+        );
+    }
+
+    #[test]
+    fn activated_output_defaults_do_not_create_a_second_physical_delta() {
+        let mut baseline = snapshot(2);
+        let output = baseline.outputs.get_mut(&OutputId(2)).unwrap();
+        output.enabled = false;
+        output.current_mode = None;
+        let mut requested = DisplayConfiguration::from_snapshot(&baseline);
+        let output = requested.outputs.get_mut(&OutputId(2)).unwrap();
+        output.enabled = true;
+        output.mode = Some(ModeId(2));
+        output.position = Point { x: 3_840, y: 200 };
+        output.scale = Scale::new(1_250).unwrap();
+        output.transform = Transform::Rotate90;
+        let mut applied = baseline.clone();
+        let output = applied.outputs.get_mut(&OutputId(2)).unwrap();
+        output.enabled = true;
+        output.current_mode = Some(ModeId(1));
+        output.position = Point { x: 1_920, y: 0 };
+        output.scale = Scale::default();
+        output.transform = Transform::Normal;
+
+        reconcile_activated_output_defaults(
+            &DisplayConfiguration::from_snapshot(&baseline),
+            &mut requested,
+            &applied,
+        );
+        let applied_configuration = DisplayConfiguration::from_snapshot(&applied);
 
         assert_eq!(
             protocol_head_action(
-                &baseline.outputs[&OutputId(1)],
-                &candidate.outputs[&OutputId(1)]
+                &applied_configuration.outputs[&OutputId(2)],
+                &requested.outputs[&OutputId(2)]
             ),
-            ProtocolHeadAction::Configure {
-                mirror_of: None,
-                delta: HeadDelta {
+            ProtocolHeadAction::Unchanged
+        );
+        assert!(configuration_matches_snapshot(&requested, &applied));
+    }
+
+    #[test]
+    fn pure_disable_accepts_the_compositors_unchanged_absolute_origin() {
+        let mut observed = snapshot(2);
+        let mut expected = DisplayConfiguration::from_snapshot(&observed);
+        expected.outputs.get_mut(&OutputId(1)).unwrap().enabled = false;
+        crate::domain::normalize(&mut expected);
+        observed.outputs.get_mut(&OutputId(1)).unwrap().enabled = false;
+
+        assert!(configuration_matches_snapshot(&expected, &observed));
+    }
+
+    #[test]
+    fn structural_phase_waits_until_every_minimal_head_change_is_observed() {
+        let mut pending = pending(WaylandOperation::Apply);
+        pending.phase = PendingWaylandPhase::Structural {
+            transition: StructuralTransition {
+                heads: std::collections::BTreeMap::from([
+                    (OutputId(1), StructuralHeadAction::LeaveMirror),
+                    (OutputId(2), StructuralHeadAction::Disable),
+                ]),
+            },
+            transition_snapshot: None,
+            complete_after_transition: false,
+        };
+        let mut partial = snapshot(2);
+        partial.outputs.get_mut(&OutputId(2)).unwrap().enabled = true;
+        pending.observe_snapshot(partial);
+        assert!(matches!(
+            pending.phase,
+            PendingWaylandPhase::Structural {
+                transition_snapshot: None,
+                ..
+            }
+        ));
+
+        let mut complete = snapshot(2);
+        complete.outputs.get_mut(&OutputId(2)).unwrap().enabled = false;
+        pending.observe_snapshot(complete);
+        assert!(matches!(
+            pending.phase,
+            PendingWaylandPhase::Structural {
+                transition_snapshot: Some(_),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn physical_changes_emit_only_the_requested_properties() {
+        type OutputChange = fn(&mut OutputConfiguration);
+
+        let observed = snapshot(2);
+        let baseline = DisplayConfiguration::from_snapshot(&observed);
+        let changes: Vec<(OutputChange, HeadDelta)> = vec![
+            (
+                |output| output.mode = Some(ModeId(2)),
+                HeadDelta {
                     mode: true,
                     ..HeadDelta::default()
                 },
-            }
-        );
+            ),
+            (
+                |output| output.position = Point { x: 40, y: 20 },
+                HeadDelta {
+                    position: true,
+                    ..HeadDelta::default()
+                },
+            ),
+            (
+                |output| output.scale = Scale::new(1_250).unwrap(),
+                HeadDelta {
+                    scale: true,
+                    ..HeadDelta::default()
+                },
+            ),
+            (
+                |output| output.transform = Transform::Rotate90,
+                HeadDelta {
+                    transform: true,
+                    ..HeadDelta::default()
+                },
+            ),
+        ];
+
+        for (change, expected_delta) in changes {
+            let mut candidate = baseline.clone();
+            change(candidate.outputs.get_mut(&OutputId(1)).unwrap());
+            assert_eq!(
+                protocol_head_action(
+                    &baseline.outputs[&OutputId(1)],
+                    &candidate.outputs[&OutputId(1)]
+                ),
+                ProtocolHeadAction::Configure {
+                    mirror_of: None,
+                    delta: expected_delta,
+                }
+            );
+            assert_eq!(
+                protocol_head_action(
+                    &baseline.outputs[&OutputId(2)],
+                    &candidate.outputs[&OutputId(2)]
+                ),
+                ProtocolHeadAction::Unchanged
+            );
+        }
     }
 
     #[test]
@@ -1814,106 +2481,6 @@ mod tests {
             effective_generation(SnapshotGeneration(1), SnapshotGeneration(2), &history,),
             Err(GenerationMismatch::StateChanged)
         );
-    }
-
-    #[test]
-    fn apply_accepts_a_published_test_candidate_with_the_original_baseline() {
-        let mut baseline = snapshot(2);
-        baseline.outputs.get_mut(&OutputId(2)).unwrap().mirroring = Some(OutputId(1));
-        let mut candidate = DisplayConfiguration::from_snapshot(&baseline);
-        candidate.outputs.get_mut(&OutputId(2)).unwrap().mirror_of = None;
-        candidate.outputs.get_mut(&OutputId(2)).unwrap().position = Point { x: 1_920, y: 0 };
-
-        let mut provisional = baseline.clone();
-        provisional.generation = SnapshotGeneration(2);
-        let configured = &candidate.outputs[&OutputId(2)];
-        let provisional_target = provisional.outputs.get_mut(&OutputId(2)).unwrap();
-        provisional_target.current_mode = configured.mode;
-        provisional_target.position = configured.position;
-        provisional_target.scale = configured.scale;
-        provisional_target.transform = configured.transform;
-        provisional_target.mirroring = configured.mirror_of;
-        let history = VecDeque::from([baseline.clone(), provisional.clone()]);
-
-        assert_eq!(
-            effective_generation(SnapshotGeneration(1), SnapshotGeneration(2), &history),
-            Err(GenerationMismatch::StateChanged)
-        );
-        assert_eq!(
-            tested_candidate_snapshot(
-                SnapshotGeneration(1),
-                SnapshotGeneration(2),
-                &history,
-                &candidate,
-            ),
-            Ok(provisional)
-        );
-        assert_eq!(
-            protocol_head_action(
-                &DisplayConfiguration::from_snapshot(&baseline).outputs[&OutputId(2)],
-                &candidate.outputs[&OutputId(2)],
-            ),
-            ProtocolHeadAction::Configure {
-                mirror_of: None,
-                delta: HeadDelta {
-                    mode: true,
-                    position: true,
-                    scale: true,
-                    transform: true,
-                },
-            }
-        );
-    }
-
-    #[test]
-    fn apply_rejects_a_test_candidate_when_protocol_inventory_changed() {
-        type SnapshotChange = Box<dyn Fn(&mut ObservedSnapshot)>;
-        let changes: Vec<SnapshotChange> = vec![
-            Box::new(|snapshot| {
-                snapshot
-                    .outputs
-                    .get_mut(&OutputId(2))
-                    .unwrap()
-                    .identity
-                    .serial = Some("REPLACED".into());
-            }),
-            Box::new(|snapshot| {
-                snapshot.outputs.get_mut(&OutputId(2)).unwrap().modes.pop();
-            }),
-            Box::new(|snapshot| {
-                snapshot
-                    .outputs
-                    .get_mut(&OutputId(2))
-                    .unwrap()
-                    .capabilities
-                    .configuration = Capability::Unsupported("fixture");
-            }),
-            Box::new(|snapshot| {
-                snapshot.outputs.remove(&OutputId(2));
-            }),
-            Box::new(|snapshot| {
-                snapshot.capabilities.test_configuration = Capability::Unsupported("fixture");
-            }),
-        ];
-
-        for change in changes {
-            let baseline = snapshot(2);
-            let candidate = DisplayConfiguration::from_snapshot(&baseline);
-            let mut provisional = baseline.clone();
-            provisional.generation = SnapshotGeneration(2);
-            change(&mut provisional);
-            let history = VecDeque::from([baseline, provisional]);
-
-            assert_eq!(
-                tested_candidate_snapshot(
-                    SnapshotGeneration(1),
-                    SnapshotGeneration(2),
-                    &history,
-                    &candidate,
-                ),
-                Err(GenerationMismatch::StateChanged)
-            );
-        }
     }
 
     #[test]

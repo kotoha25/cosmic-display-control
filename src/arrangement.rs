@@ -7,14 +7,15 @@
 
 use std::collections::BTreeSet;
 
+use cosmic::iced::advanced::text::{self, Paragraph as _};
 use cosmic::iced::mouse;
 use cosmic::iced::widget::canvas::{self, Event, Frame, Geometry, Path};
-use cosmic::iced::{Color, Point as CanvasPoint, Rectangle, Renderer, border};
+use cosmic::iced::{Color, Pixels, Point as CanvasPoint, Rectangle, Renderer, Size, border};
 
 use crate::app::Message;
 use crate::domain::{
     DisplayConfiguration, ObservedOutput, ObservedSnapshot, OutputConfiguration, OutputId,
-    OutputKind, Point, active_mirror_groups, connected_drag_positions, display_number,
+    OutputKind, Point, configured_mirror_groups, connected_drag_positions, display_number,
     horizontal_reorder_positions, nearest_connected_drag_positions, snap_position,
     vertical_reorder_positions,
 };
@@ -34,6 +35,7 @@ const NUMBER_VERTICAL_OFFSET: f32 = -12.0;
 const NAME_VERTICAL_OFFSET: f32 = 20.0;
 const CONNECTOR_VERTICAL_OFFSET: f32 = 42.0;
 const MAX_CONNECTOR_TEXT_SIZE: u16 = 13;
+const SLASH_CONTENT_CLEARANCE: f32 = 2.0;
 const DARK_SELECTED_TEXT: Color = Color::from_rgb(0.2, 0.2, 0.2);
 const MINIMUM_TEXT_CONTRAST: f32 = 4.5;
 const MONITOR_WIDTH_SCALE: f32 = 0.95;
@@ -192,6 +194,14 @@ impl canvas::Program<Message, cosmic::Theme> for Arrangement<'_> {
                     .rev()
                     .find(|(_, rectangle)| rectangle.contains(cursor_position))?
                     .0;
+                if !self
+                    .configuration
+                    .outputs
+                    .get(&output)
+                    .is_some_and(|configured| configured.enabled)
+                {
+                    return Some(canvas::Action::publish(Message::Select(output)).and_capture());
+                }
                 let logical_origin = self.configuration.outputs.get(&output)?.position;
                 *state = Some(DragState {
                     output,
@@ -252,7 +262,7 @@ impl canvas::Program<Message, cosmic::Theme> for Arrangement<'_> {
         let canvas_background: Color = theme.cosmic().bg_component_color().into();
         frame.fill_rectangle(CanvasPoint::ORIGIN, bounds.size(), canvas_background);
         let accent: Color = theme.cosmic().accent.base.into();
-        let badge_colors = identification_badge_colors(theme.cosmic().bg_color().into());
+        let badge_background: Color = theme.cosmic().bg_color().into();
         let transform = state
             .as_ref()
             .map_or_else(|| self.canvas_transform(bounds), |drag| drag.transform);
@@ -260,8 +270,23 @@ impl canvas::Program<Message, cosmic::Theme> for Arrangement<'_> {
             let members = self.visual_members(id);
             let (selected, primary) =
                 monitor_visual_state(self.selected, self.configuration.xwayland_primary, &members);
+            let enabled = members.iter().any(|member| {
+                self.configuration
+                    .outputs
+                    .get(member)
+                    .is_some_and(|configured| configured.enabled)
+            });
             let geometry = monitor_geometry(rectangle);
-            let colors = monitor_colors(selected, accent);
+            let colors = if enabled {
+                monitor_colors(selected, accent)
+            } else {
+                disabled_monitor_colors(selected)
+            };
+            let badge_colors = if enabled {
+                identification_badge_colors(badge_background)
+            } else {
+                identification_badge_colors(grayscale_color(badge_background))
+            };
             let monitor = Path::rounded_rectangle(
                 geometry.outer.position(),
                 geometry.outer.size(),
@@ -284,6 +309,20 @@ impl canvas::Program<Message, cosmic::Theme> for Arrangement<'_> {
             let center = geometry.screen.center();
             let identification = display_number_label(self.snapshot, &members);
             let badge = identification_badge(center, &identification, geometry.screen.width);
+            let identification_size = identification_text_size(&identification, geometry.screen);
+            let labels = display_labels(name, connector, identification, geometry.screen);
+            if !enabled {
+                let obstacles = display_content_obstacles(geometry.screen, badge, &labels);
+                let slash = disabled_slash_geometry(geometry.screen, &obstacles);
+                for segment in [slash.leading, slash.trailing] {
+                    frame.stroke(
+                        &Path::line(segment.start, segment.end),
+                        canvas::Stroke::default()
+                            .with_color(colors.slash)
+                            .with_width(slash.width),
+                    );
+                }
+            }
             frame.fill(
                 &Path::rounded_rectangle(
                     badge.position(),
@@ -295,7 +334,7 @@ impl canvas::Program<Message, cosmic::Theme> for Arrangement<'_> {
             if primary {
                 frame.fill(&primary_crown(geometry.screen), colors.label);
             }
-            for label in display_labels(name, connector, identification, geometry.screen) {
+            for label in labels {
                 frame.fill_text(canvas::Text {
                     content: label.content,
                     position: CanvasPoint::new(center.x, center.y + label.vertical_offset),
@@ -310,6 +349,20 @@ impl canvas::Program<Message, cosmic::Theme> for Arrangement<'_> {
                     ..canvas::Text::default()
                 });
             }
+            for slash in disabled_identification_slashes(
+                self.snapshot,
+                self.configuration,
+                &members,
+                badge,
+                identification_size,
+            ) {
+                frame.stroke(
+                    &Path::line(slash.start, slash.end),
+                    canvas::Stroke::default()
+                        .with_color(badge_colors.text)
+                        .with_width(2.5),
+                );
+            }
         }
         vec![frame.into_geometry()]
     }
@@ -322,12 +375,22 @@ impl canvas::Program<Message, cosmic::Theme> for Arrangement<'_> {
     ) -> mouse::Interaction {
         if state.is_some() {
             mouse::Interaction::Grabbing
-        } else if cursor.position_in(bounds).is_some_and(|position| {
+        } else if let Some(output) = cursor.position_in(bounds).and_then(|position| {
             self.screen_rects(self.canvas_transform(bounds))
                 .iter()
-                .any(|(_, rectangle)| rectangle.contains(position))
+                .rev()
+                .find_map(|(id, rectangle)| rectangle.contains(position).then_some(*id))
         }) {
-            mouse::Interaction::Grab
+            if self
+                .configuration
+                .outputs
+                .get(&output)
+                .is_some_and(|configured| configured.enabled)
+            {
+                mouse::Interaction::Grab
+            } else {
+                mouse::Interaction::Pointer
+            }
         } else {
             mouse::Interaction::default()
         }
@@ -532,11 +595,11 @@ impl Arrangement<'_> {
     }
 
     fn visual_outputs(&self) -> Vec<(OutputId, BTreeSet<OutputId>)> {
-        let mirror_groups = active_mirror_groups(self.configuration);
+        let mirror_groups = configured_mirror_groups(self.configuration);
         let mut emitted = BTreeSet::new();
         let mut outputs = Vec::new();
-        for (&id, configured) in &self.configuration.outputs {
-            if !configured.enabled || emitted.contains(&id) {
+        for &id in self.configuration.outputs.keys() {
+            if emitted.contains(&id) {
                 continue;
             }
             if let Some(group) = mirror_groups
@@ -753,11 +816,25 @@ struct MonitorGeometry {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+struct SlashGeometry {
+    leading: LineSegment,
+    trailing: LineSegment,
+    width: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct LineSegment {
+    start: CanvasPoint,
+    end: CanvasPoint,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct MonitorColors {
     frame: Color,
     screen: Color,
     button: Color,
     label: Color,
+    slash: Color,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -799,6 +876,95 @@ fn monitor_geometry(outer: Rectangle) -> MonitorGeometry {
     }
 }
 
+fn disabled_slash_geometry(screen: Rectangle, obstacles: &[Rectangle]) -> SlashGeometry {
+    let shortest_side = screen.width.min(screen.height);
+    let width = (shortest_side * 0.06)
+        .clamp(3.0, 8.0)
+        .min(shortest_side * 0.2);
+    let inset = (shortest_side * 0.1)
+        .clamp(width / 2.0, 12.0)
+        .min(shortest_side / 3.0);
+    let start = CanvasPoint::new(screen.x + inset, screen.y + screen.height - inset);
+    let end = CanvasPoint::new(screen.x + screen.width - inset, screen.y + inset);
+    let clearance = width / 2.0 + SLASH_CONTENT_CLEARANCE;
+    let gap = obstacles
+        .iter()
+        .filter_map(|obstacle| {
+            line_rectangle_interval(
+                start,
+                end,
+                Rectangle {
+                    x: obstacle.x - clearance,
+                    y: obstacle.y - clearance,
+                    width: obstacle.width + clearance * 2.0,
+                    height: obstacle.height + clearance * 2.0,
+                },
+            )
+        })
+        .fold(None, |gap, (enter, exit)| {
+            Some(gap.map_or((enter, exit), |(start, end): (f32, f32)| {
+                (start.min(enter), end.max(exit))
+            }))
+        });
+    let (gap_start, gap_end) = gap.unwrap_or((0.45, 0.55));
+    SlashGeometry {
+        leading: LineSegment {
+            start,
+            end: interpolate(start, end, gap_start),
+        },
+        trailing: LineSegment {
+            start: interpolate(start, end, gap_end),
+            end,
+        },
+        width,
+    }
+}
+
+fn line_rectangle_interval(
+    start: CanvasPoint,
+    end: CanvasPoint,
+    rectangle: Rectangle,
+) -> Option<(f32, f32)> {
+    let mut enter: f32 = 0.0;
+    let mut exit: f32 = 1.0;
+    for (origin, delta, minimum, maximum) in [
+        (
+            start.x,
+            end.x - start.x,
+            rectangle.x,
+            rectangle.x + rectangle.width,
+        ),
+        (
+            start.y,
+            end.y - start.y,
+            rectangle.y,
+            rectangle.y + rectangle.height,
+        ),
+    ] {
+        if delta.abs() <= f32::EPSILON {
+            if origin < minimum || origin > maximum {
+                return None;
+            }
+            continue;
+        }
+        let first = (minimum - origin) / delta;
+        let second = (maximum - origin) / delta;
+        enter = enter.max(first.min(second));
+        exit = exit.min(first.max(second));
+        if enter > exit {
+            return None;
+        }
+    }
+    Some((enter.clamp(0.0, 1.0), exit.clamp(0.0, 1.0)))
+}
+
+fn interpolate(start: CanvasPoint, end: CanvasPoint, amount: f32) -> CanvasPoint {
+    CanvasPoint::new(
+        start.x + (end.x - start.x) * amount,
+        start.y + (end.y - start.y) * amount,
+    )
+}
+
 fn monitor_colors(selected: bool, accent: Color) -> MonitorColors {
     let selected_frame = shade_color(accent, 0.55);
     if selected {
@@ -807,6 +973,7 @@ fn monitor_colors(selected: bool, accent: Color) -> MonitorColors {
             screen: accent,
             button: readable_text(selected_frame),
             label: readable_accent_text(accent),
+            slash: Color::TRANSPARENT,
         }
     } else {
         let frame = Color::from_rgb8(102, 102, 102);
@@ -815,7 +982,29 @@ fn monitor_colors(selected: bool, accent: Color) -> MonitorColors {
             screen: selected_frame,
             button: readable_text(frame),
             label: readable_text(selected_frame),
+            slash: Color::TRANSPARENT,
         }
+    }
+}
+
+fn disabled_monitor_colors(selected: bool) -> MonitorColors {
+    let (frame, screen) = if selected {
+        (
+            Color::from_rgb8(48, 48, 48),
+            Color::from_rgb8(174, 174, 174),
+        )
+    } else {
+        (
+            Color::from_rgb8(92, 92, 92),
+            Color::from_rgb8(150, 150, 150),
+        )
+    };
+    MonitorColors {
+        frame,
+        screen,
+        button: readable_text(frame),
+        label: readable_text(screen),
+        slash: Color::from_rgb8(36, 36, 36),
     }
 }
 
@@ -824,6 +1013,16 @@ fn shade_color(color: Color, factor: f32) -> Color {
         r: color.r * factor,
         g: color.g * factor,
         b: color.b * factor,
+        a: color.a,
+    }
+}
+
+fn grayscale_color(color: Color) -> Color {
+    let gray = color.r * 0.2126 + color.g * 0.7152 + color.b * 0.0722;
+    Color {
+        r: gray,
+        g: gray,
+        b: gray,
         a: color.a,
     }
 }
@@ -869,6 +1068,37 @@ fn display_labels(
     ]
 }
 
+fn display_content_obstacles(
+    screen: Rectangle,
+    badge: Rectangle,
+    labels: &[DisplayLabel; 3],
+) -> [Rectangle; 3] {
+    let center = screen.center();
+    [
+        badge,
+        display_label_bounds(screen, center, &labels[1]),
+        display_label_bounds(screen, center, &labels[2]),
+    ]
+}
+
+fn display_label_bounds(screen: Rectangle, center: CanvasPoint, label: &DisplayLabel) -> Rectangle {
+    let width = label.content.chars().count().max(1) as f32
+        * f32::from(label.size)
+        * AVERAGE_GLYPH_WIDTH_RATIO;
+    let height = f32::from(label.size);
+    let left = (center.x - width / 2.0).clamp(screen.x, screen.x + screen.width);
+    let right = (center.x + width / 2.0).clamp(screen.x, screen.x + screen.width);
+    let text_center_y = center.y + label.vertical_offset;
+    let top = (text_center_y - height / 2.0).clamp(screen.y, screen.y + screen.height);
+    let bottom = (text_center_y + height / 2.0).clamp(screen.y, screen.y + screen.height);
+    Rectangle {
+        x: left,
+        y: top,
+        width: right - left,
+        height: bottom - top,
+    }
+}
+
 fn name_text_size(name: &str, rectangle: Rectangle) -> u16 {
     let character_count = name.chars().count().max(1) as f32;
     let available_width = (rectangle.width - NAME_HORIZONTAL_PADDING).max(0.0);
@@ -886,10 +1116,11 @@ fn identification_text_size(identification: &str, rectangle: Rectangle) -> u16 {
     let character_count = identification.chars().count().max(1) as f32;
     let available_width = (rectangle.width - NAME_HORIZONTAL_PADDING).max(1.0);
     let width_limited = available_width / (character_count * AVERAGE_GLYPH_WIDTH_RATIO);
-    width_limited.floor().clamp(
+    let clamped = width_limited.floor().clamp(
         f32::from(MIN_NAME_TEXT_SIZE),
         f32::from(IDENTIFICATION_TEXT_SIZE),
-    ) as u16
+    ) as i32;
+    u16::try_from(clamped).unwrap_or(MIN_NAME_TEXT_SIZE)
 }
 
 fn identification_badge(
@@ -944,6 +1175,93 @@ fn display_number_label(snapshot: &ObservedSnapshot, members: &BTreeSet<OutputId
         .map(|number| number.to_string())
         .collect::<Vec<_>>()
         .join(" + ")
+}
+
+fn disabled_identification_slashes(
+    snapshot: &ObservedSnapshot,
+    configuration: &DisplayConfiguration,
+    members: &BTreeSet<OutputId>,
+    badge: Rectangle,
+    text_size: u16,
+) -> Vec<LineSegment> {
+    identification_member_bounds(snapshot, members, badge, text_size)
+        .into_iter()
+        .filter(|(id, _)| {
+            configuration
+                .outputs
+                .get(id)
+                .is_some_and(|output| !output.enabled)
+        })
+        .map(|(_, bounds)| {
+            let horizontal_padding = 2.0;
+            let vertical_padding = 3.0;
+            let left = (bounds.x - horizontal_padding).max(badge.x + 2.0);
+            let right =
+                (bounds.x + bounds.width + horizontal_padding).min(badge.x + badge.width - 2.0);
+            let top = (bounds.y + vertical_padding).max(badge.y + 2.0);
+            let bottom =
+                (bounds.y + bounds.height - vertical_padding).min(badge.y + badge.height - 2.0);
+            LineSegment {
+                start: CanvasPoint::new(left, bottom),
+                end: CanvasPoint::new(right, top),
+            }
+        })
+        .collect()
+}
+
+fn identification_member_bounds(
+    snapshot: &ObservedSnapshot,
+    members: &BTreeSet<OutputId>,
+    badge: Rectangle,
+    text_size: u16,
+) -> Vec<(OutputId, Rectangle)> {
+    let labels = members
+        .iter()
+        .filter_map(|&id| display_number(snapshot, id).map(|number| (id, number.to_string())))
+        .collect::<Vec<_>>();
+    let full_text = labels
+        .iter()
+        .map(|(_, label)| label.as_str())
+        .collect::<Vec<_>>()
+        .join(" + ");
+    type RendererParagraph = <Renderer as text::Renderer>::Paragraph;
+    let paragraph = RendererParagraph::with_text(text::Text {
+        content: full_text.as_str(),
+        bounds: Size::INFINITE,
+        size: Pixels(f32::from(text_size)),
+        line_height: text::LineHeight::default(),
+        font: cosmic::iced::Font::default(),
+        align_x: text::Alignment::Left,
+        align_y: cosmic::iced::alignment::Vertical::Center,
+        shaping: text::Shaping::Advanced,
+        wrapping: text::Wrapping::None,
+        ellipsize: text::Ellipsize::None,
+    });
+    let paragraph_width = paragraph.min_width();
+    let paragraph_height = paragraph.min_height();
+    let text_left = badge.center().x - paragraph_width / 2.0;
+    let text_top = badge.center().y - paragraph_height / 2.0;
+    let mut grapheme_offset = 0usize;
+    labels
+        .into_iter()
+        .filter_map(|(id, label)| {
+            let grapheme_count = label.chars().count();
+            let start = paragraph.grapheme_position(0, grapheme_offset)?.x;
+            let end = paragraph
+                .grapheme_position(0, grapheme_offset + grapheme_count)?
+                .x;
+            grapheme_offset += grapheme_count + 3;
+            Some((
+                id,
+                Rectangle {
+                    x: text_left + start,
+                    y: text_top,
+                    width: (end - start).max(1.0),
+                    height: paragraph_height,
+                },
+            ))
+        })
+        .collect()
 }
 
 fn monitor_visual_state(
@@ -1043,6 +1361,31 @@ fn logical_rectangle(
 mod tests {
     use super::*;
 
+    fn content_obstacle_bounds(obstacles: &[Rectangle]) -> Rectangle {
+        let left = obstacles
+            .iter()
+            .map(|obstacle| obstacle.x)
+            .fold(f32::INFINITY, f32::min);
+        let top = obstacles
+            .iter()
+            .map(|obstacle| obstacle.y)
+            .fold(f32::INFINITY, f32::min);
+        let right = obstacles
+            .iter()
+            .map(|obstacle| obstacle.x + obstacle.width)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let bottom = obstacles
+            .iter()
+            .map(|obstacle| obstacle.y + obstacle.height)
+            .fold(f32::NEG_INFINITY, f32::max);
+        Rectangle {
+            x: left,
+            y: top,
+            width: right - left,
+            height: bottom - top,
+        }
+    }
+
     #[test]
     fn visibility_filters_drawing_without_reframing_the_physical_layout() {
         let snapshot = crate::test_support::snapshot(3);
@@ -1122,6 +1465,41 @@ mod tests {
     }
 
     #[test]
+    fn disabled_output_remains_visible_at_its_configured_position() {
+        let snapshot = crate::test_support::snapshot(2);
+        let mut configuration = DisplayConfiguration::from_snapshot(&snapshot);
+        configuration.outputs.get_mut(&OutputId(2)).unwrap().enabled = false;
+        let arrangement = Arrangement {
+            snapshot: &snapshot,
+            configuration: &configuration,
+            visibility: OutputVisibility::ALL,
+            selected: Some(OutputId(2)),
+        };
+
+        assert_eq!(
+            arrangement
+                .visual_outputs()
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>(),
+            vec![OutputId(1), OutputId(2)]
+        );
+        assert_eq!(
+            arrangement
+                .logical_rects()
+                .into_iter()
+                .find(|(id, _)| *id == OutputId(2))
+                .unwrap()
+                .1,
+            logical_rectangle(
+                &snapshot.outputs[&OutputId(2)],
+                &configuration.outputs[&OutputId(2)]
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
     fn mirror_group_is_one_visual_output_using_the_source_geometry() {
         let snapshot = crate::test_support::snapshot(3);
         let mut configuration = DisplayConfiguration::from_snapshot(&snapshot);
@@ -1160,6 +1538,152 @@ mod tests {
         assert_eq!(
             display_number_label(&snapshot, &BTreeSet::from([OutputId(1), OutputId(3)])),
             "1 + 3"
+        );
+    }
+
+    #[test]
+    fn disabled_mirror_target_remains_in_the_configured_group() {
+        let snapshot = crate::test_support::snapshot(2);
+        let mut configuration = DisplayConfiguration::from_snapshot(&snapshot);
+        let target = configuration.outputs.get_mut(&OutputId(2)).unwrap();
+        target.mirror_of = Some(OutputId(1));
+        target.enabled = false;
+        let arrangement = Arrangement {
+            snapshot: &snapshot,
+            configuration: &configuration,
+            visibility: OutputVisibility::ALL,
+            selected: Some(OutputId(2)),
+        };
+
+        assert_eq!(
+            arrangement.visual_outputs(),
+            vec![(OutputId(1), BTreeSet::from([OutputId(1), OutputId(2)]))]
+        );
+        let rectangles = arrangement.logical_rects();
+        assert_eq!(rectangles.len(), 1);
+        assert_eq!(
+            rectangles[0].1,
+            logical_rectangle(
+                &snapshot.outputs[&OutputId(1)],
+                &configuration.outputs[&OutputId(1)]
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            display_number_label(&snapshot, &arrangement.visual_members(OutputId(1))),
+            "1 + 2"
+        );
+    }
+
+    #[test]
+    fn disabled_group_members_are_crossed_individually_in_the_badge() {
+        let snapshot = crate::test_support::snapshot(3);
+        let mut configuration = DisplayConfiguration::from_snapshot(&snapshot);
+        configuration
+            .outputs
+            .get_mut(&OutputId(3))
+            .unwrap()
+            .mirror_of = Some(OutputId(1));
+        configuration.outputs.get_mut(&OutputId(3)).unwrap().enabled = false;
+        let members = BTreeSet::from([OutputId(1), OutputId(3)]);
+        let badge = Rectangle {
+            x: 20.0,
+            y: 30.0,
+            width: 120.0,
+            height: BADGE_HEIGHT,
+        };
+
+        let slashes = disabled_identification_slashes(
+            &snapshot,
+            &configuration,
+            &members,
+            badge,
+            IDENTIFICATION_TEXT_SIZE,
+        );
+
+        assert_eq!(slashes.len(), 1);
+        let slash = slashes[0];
+        assert!(slash.start.x < slash.end.x);
+        assert!(slash.start.y > slash.end.y);
+        assert!(badge.contains(slash.start));
+        assert!(badge.contains(slash.end));
+        let bounds =
+            identification_member_bounds(&snapshot, &members, badge, IDENTIFICATION_TEXT_SIZE);
+        let source = bounds.iter().find(|(id, _)| *id == OutputId(1)).unwrap().1;
+        let disabled = bounds.iter().find(|(id, _)| *id == OutputId(3)).unwrap().1;
+        assert!(line_rectangle_interval(slash.start, slash.end, disabled).is_some());
+        assert!(line_rectangle_interval(slash.start, slash.end, source).is_none());
+    }
+
+    #[test]
+    fn source_and_target_slashes_use_their_own_measured_number_bounds() {
+        let snapshot = crate::test_support::snapshot(3);
+        let mut configuration = DisplayConfiguration::from_snapshot(&snapshot);
+        configuration
+            .outputs
+            .get_mut(&OutputId(3))
+            .unwrap()
+            .mirror_of = Some(OutputId(1));
+        configuration.outputs.get_mut(&OutputId(1)).unwrap().enabled = false;
+        configuration.outputs.get_mut(&OutputId(3)).unwrap().enabled = false;
+        let members = BTreeSet::from([OutputId(1), OutputId(3)]);
+        let badge = Rectangle {
+            x: 20.0,
+            y: 30.0,
+            width: 120.0,
+            height: BADGE_HEIGHT,
+        };
+        let bounds =
+            identification_member_bounds(&snapshot, &members, badge, IDENTIFICATION_TEXT_SIZE);
+        let slashes = disabled_identification_slashes(
+            &snapshot,
+            &configuration,
+            &members,
+            badge,
+            IDENTIFICATION_TEXT_SIZE,
+        );
+
+        assert_eq!(slashes.len(), 2);
+        for ((id, bounds), slash) in bounds.iter().zip(&slashes) {
+            assert!(matches!(*id, OutputId(1) | OutputId(3)));
+            assert!(line_rectangle_interval(slash.start, slash.end, *bounds).is_some());
+        }
+        assert!(slashes[0].end.x < slashes[1].start.x);
+    }
+
+    #[test]
+    fn coincident_disabled_outputs_preserve_their_configured_positions() {
+        let snapshot = crate::test_support::snapshot(3);
+        let mut configuration = DisplayConfiguration::from_snapshot(&snapshot);
+        let shared_position = configuration.outputs[&OutputId(1)].position;
+        for id in [OutputId(2), OutputId(3)] {
+            let output = configuration.outputs.get_mut(&id).unwrap();
+            output.enabled = false;
+            output.position = shared_position;
+        }
+        let arrangement = Arrangement {
+            snapshot: &snapshot,
+            configuration: &configuration,
+            visibility: OutputVisibility::ALL,
+            selected: Some(OutputId(3)),
+        };
+
+        let rectangles = arrangement.logical_rects();
+        for (id, rectangle) in &rectangles {
+            assert_eq!(
+                *rectangle,
+                logical_rectangle(&snapshot.outputs[id], &configuration.outputs[id]).unwrap()
+            );
+        }
+        assert_eq!(rectangles[0].1.x, shared_position.x);
+        assert_eq!(rectangles[0].1.y, shared_position.y);
+        assert_eq!(
+            configuration.outputs[&OutputId(2)].position,
+            shared_position
+        );
+        assert_eq!(
+            configuration.outputs[&OutputId(3)].position,
+            shared_position
         );
     }
 
@@ -1257,6 +1781,122 @@ mod tests {
     }
 
     #[test]
+    fn disabled_slash_stays_inside_the_monitor_screen() {
+        let screen = monitor_geometry(Rectangle {
+            x: 10.0,
+            y: 20.0,
+            width: 300.0,
+            height: 180.0,
+        })
+        .screen;
+        let labels = display_labels("Laptop display".into(), "eDP-1".into(), "3".into(), screen);
+        let badge = identification_badge(screen.center(), "3", screen.width);
+        let obstacles = display_content_obstacles(screen, badge, &labels);
+        let slash = disabled_slash_geometry(screen, &obstacles);
+
+        assert!(slash.leading.start.x >= screen.x);
+        assert!(slash.leading.start.y <= screen.y + screen.height);
+        assert!(slash.trailing.end.x <= screen.x + screen.width);
+        assert!(slash.trailing.end.y >= screen.y);
+        assert!(slash.leading.start.x < slash.leading.end.x);
+        assert!(slash.leading.start.y > slash.leading.end.y);
+        assert!(slash.trailing.start.x < slash.trailing.end.x);
+        assert!(slash.trailing.start.y > slash.trailing.end.y);
+        assert!(slash.width > 0.0);
+        for obstacle in obstacles {
+            assert!(
+                line_rectangle_interval(slash.leading.start, slash.leading.end, obstacle).is_none()
+            );
+            assert!(
+                line_rectangle_interval(slash.trailing.start, slash.trailing.end, obstacle)
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn separate_content_obstacles_leave_more_of_the_disabled_slash_visible() {
+        let screen = monitor_geometry(Rectangle {
+            x: 10.0,
+            y: 20.0,
+            width: 200.0,
+            height: 110.0,
+        })
+        .screen;
+        let labels = display_labels("Laptop display".into(), "eDP-1".into(), "3".into(), screen);
+        let badge = identification_badge(screen.center(), "3", screen.width);
+        let obstacles = display_content_obstacles(screen, badge, &labels);
+        let compact = disabled_slash_geometry(screen, &obstacles);
+        let legacy_bounds = content_obstacle_bounds(&obstacles);
+        let legacy = disabled_slash_geometry(screen, &[legacy_bounds]);
+
+        assert!(
+            compact.leading.end.x >= legacy.leading.end.x,
+            "compact={compact:?}, legacy={legacy:?}, obstacles={obstacles:?}"
+        );
+        assert!(
+            compact.trailing.start.x < legacy.trailing.start.x,
+            "compact={compact:?}, legacy={legacy:?}, obstacles={obstacles:?}"
+        );
+        let compact_visible = compact.leading.end.x - compact.leading.start.x
+            + compact.trailing.end.x
+            - compact.trailing.start.x;
+        let legacy_visible = legacy.leading.end.x - legacy.leading.start.x + legacy.trailing.end.x
+            - legacy.trailing.start.x;
+        assert!(compact_visible > legacy_visible);
+    }
+
+    #[test]
+    fn grouped_display_content_is_not_crossed_by_the_compact_slash() {
+        let screen = monitor_geometry(Rectangle {
+            x: 10.0,
+            y: 20.0,
+            width: 300.0,
+            height: 180.0,
+        })
+        .screen;
+        let labels = display_labels(
+            "Acme - Extra Wide Fixture".into(),
+            "DP-1".into(),
+            "1 + 3".into(),
+            screen,
+        );
+        let badge = identification_badge(screen.center(), "1 + 3", screen.width);
+        let obstacles = display_content_obstacles(screen, badge, &labels);
+        let slash = disabled_slash_geometry(screen, &obstacles);
+
+        for obstacle in obstacles {
+            assert!(
+                line_rectangle_interval(slash.leading.start, slash.leading.end, obstacle).is_none()
+            );
+            assert!(
+                line_rectangle_interval(slash.trailing.start, slash.trailing.end, obstacle)
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn compact_slash_keeps_two_visible_segments_on_a_small_monitor() {
+        let screen = monitor_geometry(Rectangle {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 60.0,
+        })
+        .screen;
+        let labels = display_labels("Laptop".into(), "eDP-1".into(), "1".into(), screen);
+        let badge = identification_badge(screen.center(), "1", screen.width);
+        let obstacles = display_content_obstacles(screen, badge, &labels);
+        let slash = disabled_slash_geometry(screen, &obstacles);
+
+        assert!(slash.leading.start.x < slash.leading.end.x);
+        assert!(slash.trailing.start.x < slash.trailing.end.x);
+        assert!(slash.leading.start.x >= screen.x);
+        assert!(slash.trailing.end.x <= screen.x + screen.width);
+    }
+
+    #[test]
     fn canvas_reduces_and_centers_the_whole_layout_without_horizontal_gaps() {
         let snapshot = crate::test_support::snapshot(3);
         let configuration = DisplayConfiguration::from_snapshot(&snapshot);
@@ -1286,7 +1926,7 @@ mod tests {
         }
         let group_left = rectangles.first().unwrap().1.x;
         let group_right = rectangles.last().unwrap().1.x + rectangles.last().unwrap().1.width;
-        assert!(((group_left + group_right) / 2.0 - bounds.center().x).abs() < 0.001);
+        assert!((f32::midpoint(group_left, group_right) - bounds.center().x).abs() < 0.001);
     }
 
     #[test]
@@ -1354,7 +1994,7 @@ mod tests {
 
         assert!((chin - geometry.outer.height * MONITOR_CHIN_RATIO).abs() < 0.001);
         assert!((geometry.button_center.y - (screen_bottom + chin / 2.0)).abs() < 0.001);
-        assert_eq!(geometry.button_center.x, geometry.outer.center().x);
+        assert!((geometry.button_center.x - geometry.outer.center().x).abs() < 0.001);
         assert!(geometry.button_radius <= chin * 0.25);
     }
 
@@ -1369,11 +2009,38 @@ mod tests {
         assert!(selected.frame.b < accent.b);
         assert_eq!(selected.label, DARK_SELECTED_TEXT);
         assert_eq!(unselected.screen, selected.frame);
-        assert_eq!(unselected.screen.a, 1.0);
+        assert!((unselected.screen.a - 1.0).abs() < f32::EPSILON);
         assert_eq!(unselected.frame, Color::from_rgb8(102, 102, 102));
-        assert_eq!(unselected.frame.a, 1.0);
+        assert!((unselected.frame.a - 1.0).abs() < f32::EPSILON);
         assert_eq!(unselected.button, readable_text(unselected.frame));
         assert_eq!(unselected.label, readable_text(unselected.screen));
+    }
+
+    #[test]
+    fn disabled_monitor_colors_are_gray_and_emphasize_selection() {
+        let selected = disabled_monitor_colors(true);
+        let unselected = disabled_monitor_colors(false);
+
+        for color in [
+            selected.frame,
+            selected.screen,
+            selected.button,
+            selected.label,
+            selected.slash,
+            unselected.frame,
+            unselected.screen,
+            unselected.button,
+            unselected.label,
+            unselected.slash,
+        ] {
+            assert!((color.r - color.g).abs() < f32::EPSILON);
+            assert!((color.g - color.b).abs() < f32::EPSILON);
+        }
+        assert!(
+            contrast_ratio(selected.frame, selected.screen)
+                > contrast_ratio(unselected.frame, unselected.screen)
+        );
+        assert!(contrast_ratio(selected.slash, selected.screen) >= MINIMUM_TEXT_CONTRAST);
     }
 
     #[test]
@@ -1620,6 +2287,46 @@ mod tests {
     }
 
     #[test]
+    fn disabled_output_can_be_selected_without_starting_a_drag() {
+        let snapshot = crate::test_support::snapshot(2);
+        let mut configuration = DisplayConfiguration::from_snapshot(&snapshot);
+        configuration.outputs.get_mut(&OutputId(2)).unwrap().enabled = false;
+        let arrangement = Arrangement {
+            snapshot: &snapshot,
+            configuration: &configuration,
+            visibility: OutputVisibility::ALL,
+            selected: None,
+        };
+        let bounds = Rectangle {
+            x: 0.0,
+            y: 0.0,
+            width: 980.0,
+            height: 280.0,
+        };
+        let transform = arrangement.canvas_transform(bounds);
+        let disabled = arrangement
+            .screen_rects(transform)
+            .into_iter()
+            .find(|(id, _)| *id == OutputId(2))
+            .unwrap()
+            .1;
+        let mut state = None;
+
+        let action = <Arrangement<'_> as canvas::Program<Message, cosmic::Theme>>::update(
+            &arrangement,
+            &mut state,
+            &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            bounds,
+            mouse::Cursor::Available(disabled.center()),
+        )
+        .unwrap();
+        let (message, _, _) = action.into_inner();
+
+        assert!(matches!(message, Some(Message::Select(OutputId(2)))));
+        assert!(state.is_none());
+    }
+
+    #[test]
     fn dragged_monitor_follows_every_cursor_update_while_other_monitors_stay_fixed() {
         let snapshot = crate::test_support::snapshot(3);
         let configuration = DisplayConfiguration::from_snapshot(&snapshot);
@@ -1671,7 +2378,7 @@ mod tests {
         let preview = arrangement.screen_rects_with_preview(transform, Some(drag));
         let dragged = preview.last().unwrap();
         assert_eq!(dragged.0, dragged_id);
-        assert_eq!(dragged.1.x, original.x);
+        assert!((dragged.1.x - original.x).abs() < 0.001);
         assert!((dragged.1.y - (original.y + 30.75)).abs() < 0.001);
         for id in [OutputId(2), OutputId(3)] {
             assert_eq!(
@@ -1923,21 +2630,9 @@ mod tests {
     fn crossing_a_neighbor_center_publishes_an_atomic_row_reorder_and_reanchors_drag() {
         let snapshot = crate::test_support::snapshot(3);
         let mut configuration = DisplayConfiguration::from_snapshot(&snapshot);
-        configuration
-            .outputs
-            .get_mut(&OutputId(3))
-            .unwrap()
-            .position = Point { x: 0, y: 0 };
-        configuration
-            .outputs
-            .get_mut(&OutputId(1))
-            .unwrap()
-            .position = Point { x: 1_920, y: 0 };
-        configuration
-            .outputs
-            .get_mut(&OutputId(2))
-            .unwrap()
-            .position = Point { x: 3_840, y: 0 };
+        for (id, x) in [(OutputId(3), 0), (OutputId(1), 1_920), (OutputId(2), 3_840)] {
+            configuration.outputs.get_mut(&id).unwrap().position = Point { x, y: 0 };
+        }
         let arrangement = Arrangement {
             snapshot: &snapshot,
             configuration: &configuration,

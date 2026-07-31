@@ -1,0 +1,51 @@
+{
+  "format": "cosmic-display-control-profile",
+  "version": 1,
+  "profile": {
+    "id": 1,
+    "name": "Example desk",
+    "kind": "Manual",
+    "outputs": [
+      {
+        "id": 1,
+        "label": "Example display",
+        "identity": {
+          "connector": "DP-1",
+          "make": "Example",
+          "model": "Panel",
+          "serial": "REDACTED",
+          "edid_hash": "REDACTED-SHA256",
+          "physical_size_mm": {
+            "width": 600,
+            "height": 340
+          },
+          "drm_path": "card0-DP-1",
+          "dock_id": null
+        },
+        "kind": "External",
+        "configuration": {
+          "enabled": true,
+          "mode": {
+            "size": {
+              "width": 2560,
+              "height": 1440
+            },
+            "refresh_millihz": 60000
+          },
+          "position": {
+            "x": 0,
+            "y": 0
+          },
+          "scale": 1000,
+          "transform": "Normal",
+          "mirror_role": null
+        }
+      }
+    ],
+    "primary_role": 1,
+    "action": "Ask",
+    "triggers": [
+      "AnyTopologyChange"
+    ]
+  }
+}
