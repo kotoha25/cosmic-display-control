@@ -3,6 +3,7 @@
 *.pdb
 **/*.rs.bk
 debug/
+dist/
 target/
 vendor/
 vendor.tar

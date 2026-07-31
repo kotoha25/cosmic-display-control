@@ -152,7 +152,7 @@ impl cosmic::Application for Applet {
     fn view(&self) -> Element<'_, Message> {
         self.core
             .applet
-            .icon_button("display-symbolic")
+            .icon_button("preferences-desktop-display-symbolic")
             .on_press(Message::TogglePopup)
             .into()
     }

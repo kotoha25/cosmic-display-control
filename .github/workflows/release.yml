@@ -1,0 +1,141 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build release draft
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Check out tagged source
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes \
+            appstream \
+            cmake \
+            desktop-file-utils \
+            dpkg-dev \
+            libexpat1-dev \
+            libfontconfig1-dev \
+            libfreetype-dev \
+            libxkbcommon-dev \
+            lintian \
+            pkg-config
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Validate release version
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag=${GITHUB_REF_NAME}
+          if [[ ! $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Release tag must match vMAJOR.MINOR.PATCH: $tag" >&2
+            exit 1
+          fi
+          version=${tag#v}
+          package_ref=$(cargo pkgid -p cosmic-display-control)
+          version_fragment=${package_ref##*#}
+          cargo_version=${version_fragment##*@}
+          if [[ $cargo_version != "$version" ]]; then
+            echo "Tag $tag does not match Cargo version $cargo_version" >&2
+            exit 1
+          fi
+          if ! grep -Fq "<release version=\"$version\"" resources/app.metainfo.xml; then
+            echo "AppStream metadata does not declare release $version" >&2
+            exit 1
+          fi
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run tests
+        run: cargo test --all-features
+
+      - name: Run Clippy
+        run: cargo clippy --all-features -- -W clippy::pedantic
+
+      - name: Build Debian package
+        run: ./scripts/build-deb.sh dist
+
+      - name: Validate Debian package
+        shell: bash
+        run: |
+          set -euo pipefail
+          package=$(find dist -maxdepth 1 -type f -name '*.deb' -print -quit)
+          if [[ -z $package ]]; then
+            echo "Debian package was not produced" >&2
+            exit 1
+          fi
+          dpkg-deb --info "$package"
+          dpkg-deb --contents "$package"
+          lintian --fail-on error "$package"
+          extract_dir=$(mktemp -d)
+          trap 'rm -rf -- "$extract_dir"' EXIT
+          dpkg-deb --extract "$package" "$extract_dir"
+          test -x "$extract_dir/usr/bin/cosmic-display-control"
+          test -x "$extract_dir/usr/bin/cosmic-display-control-applet"
+          test -f "$extract_dir/usr/share/applications/io.github.kotoha25.CosmicDisplayControl.desktop"
+          test -f "$extract_dir/usr/share/applications/io.github.kotoha25.CosmicDisplayControlApplet.desktop"
+          test -f "$extract_dir/usr/share/metainfo/io.github.kotoha25.CosmicDisplayControl.metainfo.xml"
+          grep -Fxq 'Icon=preferences-desktop-display-symbolic' \
+            "$extract_dir/usr/share/applications/io.github.kotoha25.CosmicDisplayControl.desktop"
+          grep -Fxq 'Icon=preferences-desktop-display-symbolic' \
+            "$extract_dir/usr/share/applications/io.github.kotoha25.CosmicDisplayControlApplet.desktop"
+
+      - name: Generate checksums
+        run: |
+          cd dist
+          sha256sum ./*.deb > SHA256SUMS
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: cosmic-display-control-${{ github.ref_name }}-amd64
+          path: |
+            dist/*.deb
+            dist/SHA256SUMS
+          if-no-files-found: error
+
+      - name: Create or update release draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag=${GITHUB_REF_NAME}
+          if draft=$(gh release view "$tag" --json isDraft --jq '.isDraft' 2>/dev/null); then
+            if [[ $draft != true ]]; then
+              echo "Refusing to overwrite published release $tag" >&2
+              exit 1
+            fi
+            gh release upload "$tag" dist/*.deb dist/SHA256SUMS --clobber
+          else
+            gh release create "$tag" \
+              dist/*.deb \
+              dist/SHA256SUMS \
+              --draft \
+              --generate-notes \
+              --title "COSMIC Display Control $tag" \
+              --verify-tag
+          fi

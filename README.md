@@ -8,14 +8,32 @@ A native display configuration utility and panel applet for the COSMIC™ deskto
 
 ## Installation
 
-On Pop!_OS or Ubuntu, install the build dependencies first:
+### Debian, Ubuntu, and Pop!_OS
+
+Download the latest `.deb` from the
+[Releases](https://github.com/kotoha25/cosmic-display-control/releases) page,
+then install it with APT:
+
+```sh
+sudo apt install ./cosmic-display-control_*_amd64.deb
+```
+
+To uninstall the package:
+
+```sh
+sudo apt remove cosmic-display-control
+```
+
+### Build from source
+
+Install the build dependencies first:
 
 ```sh
 sudo apt install cargo cmake just libexpat1-dev libfontconfig1-dev \
   libfreetype-dev libxkbcommon-dev pkg-config
 ```
 
-Build and install COSMIC Display Control:
+Clone, build, and install COSMIC Display Control:
 
 ```sh
 git clone https://github.com/kotoha25/cosmic-display-control.git
@@ -30,7 +48,7 @@ add the applet, open the COSMIC panel settings, manage the panel applets, and ad
 settings or sign out and back in so COSMIC can refresh the installed desktop
 entries.
 
-To uninstall both the settings application and the panel applet:
+To uninstall a source installation:
 
 ```sh
 sudo just uninstall
@@ -84,9 +102,29 @@ cargo build --all-features
 Automated tests use the mock display backend and do not change the host's
 display configuration.
 
+### Build a release
+
+Create a local Debian package with:
+
+```sh
+just package-deb
+```
+
+From a clean `main` branch, prepare and push a release tag with:
+
+```sh
+just tag 0.1.0
+git push origin main v0.1.0
+```
+
+Pushing the tag creates a draft GitHub Release for manual review. See the
+[release process](docs/releases.md) for dependencies, generated assets,
+validation, failure recovery, and publication rules.
+
 ### Documentation
 
 - [Architecture](docs/architecture.md)
+- [Release process](docs/releases.md)
 - [Profiles and automation](docs/profiles.md)
 - [Mirror-mode manual test guide](docs/mirror-manual-test.md)
 - [Supported protocols and known limitations](context/PROTOCOLS.md)
