@@ -1,36 +1,66 @@
 # COSMIC Display Control
 
-Native, capability-aware display configuration for the COSMIC desktop. The
-package contains a full settings application and a compact panel applet.
+[![CI](https://github.com/kotoha25/cosmic-display-control/actions/workflows/ci.yml/badge.svg)](https://github.com/kotoha25/cosmic-display-control/actions/workflows/ci.yml)
+[![License](https://img.shields.io/github/license/kotoha25/cosmic-display-control)](LICENSE)
+[![GitHub stars](https://img.shields.io/github/stars/kotoha25/cosmic-display-control)](https://github.com/kotoha25/cosmic-display-control/stargazers)
 
-## Current MVP
+A native display configuration utility and panel applet for the COSMIC™ desktop.
 
-- Enumerates output-management heads and reports name, manufacturer, model,
-  mode, refresh rate, scale, orientation, position, enabled state, and the
-  XWayland primary output.
-- Edits enablement, primary output, resolution, refresh rate, scale,
-  orientation, and logical position.
-- Provides a drag-and-drop arrangement canvas with edge snapping, horizontal
-  insertion by neighboring display halves, and keyboard-accessible position
-  controls.
-- Provides Internal/External display filters and an exclusive Mirror/Extend
-  layout selector.
-- Tests and applies complete configurations through `wlr-output-management`.
-- Uses `cosmic-output-management` only when advertised for explicit mirroring,
-  precise scale, and XWayland-primary support.
-- Requires confirmation for every applied change and automatically restores
-  the last configuration after 20 seconds.
-- Keeps Apply and the 20-second Keep/Revert confirmation controls visible in a
-  fixed action bar.
-- Persists confirmed and pending rollback configurations atomically using
-  stable hardware evidence rather than transient Wayland object IDs.
-- Includes deterministic one-, two-, three-, and four-monitor simulations.
+## Installation
 
-Unsupported protocol features remain unavailable and are never reported as
-successful. Connector-based internal/external classification is explicitly
-treated as inferred.
+On Pop!_OS or Ubuntu, install the build dependencies first:
 
-## Run
+```sh
+sudo apt install cargo cmake just libexpat1-dev libfontconfig1-dev \
+  libfreetype-dev libxkbcommon-dev pkg-config
+```
+
+Build and install COSMIC Display Control:
+
+```sh
+git clone https://github.com/kotoha25/cosmic-display-control.git
+cd cosmic-display-control
+cargo build --release
+sudo just install
+```
+
+The settings application will then be available in the application library. To
+add the applet, open the COSMIC panel settings, manage the panel applets, and add
+**COSMIC Display Control**. If it does not appear immediately, reopen the panel
+settings or sign out and back in so COSMIC can refresh the installed desktop
+entries.
+
+To uninstall both the settings application and the panel applet:
+
+```sh
+sudo just uninstall
+```
+
+## Current features
+
+- Configure each display's enabled state, resolution, refresh rate, scale,
+  orientation, position, and primary status for X11 applications.
+- Arrange displays visually with drag-and-drop, edge snapping, and accessible
+  movement controls.
+- Keep disabled displays visible and selectable in their saved positions, with
+  grayscale styling and a clear strike-through indicator.
+- Switch between extended layouts and mirrored displays, then configure the
+  source and each display in the mirror group.
+- Filter internal and external displays independently and identify connected
+  displays from the arrangement panel.
+- Apply only the requested display changes, leaving unrelated displays alone,
+  with a 20-second confirmation and automatic recovery if changes are not kept.
+- Save named profiles, import and export them, restore recent configurations,
+  and adapt profiles safely when hardware or modes change.
+- React to display and dock changes with configurable automation, desktop
+  notifications, and Undo support.
+- Select compatible profiles quickly from the COSMIC panel applet or open the
+  full display settings.
+- Show only the display settings supported by the current COSMIC session.
+
+## Development
+
+### Run from source
 
 ```sh
 cargo run --bin cosmic-display-control
@@ -38,48 +68,29 @@ cargo run --bin cosmic-display-control -- --simulate=2
 cargo run --bin cosmic-display-control-applet
 ```
 
-The simulation accepts `--simulate=1`, `2`, `3`, or `4` and never needs a
-Wayland compositor or physical monitor.
+The deterministic simulation accepts `--simulate=1`, `2`, `3`, or `4` and does
+not require a Wayland compositor or physical monitors. The equivalent `just`
+recipes are `just run-simulated` and `just run-applet`.
 
-Use `just run-simulated`, `just run-applet`, and `just test` for the common
-development workflows.
-
-## Keyboard use
-
-Tab and Shift+Tab traverse controls, Space/Enter activate them, and the arrow
-buttons move the selected output in ten-logical-pixel increments with the same
-edge snapping as pointer dragging. “Keep changes” and “Revert” remain in the
-normal focus order during the visible countdown.
-
-## State and recovery
-
-State is stored under
-`$XDG_STATE_HOME/cosmic-display-control/display-state.ron`, falling back to
-`$HOME/.local/state`. A pending rollback is restored on the next start. Empty
-or version-0 state migrates to version 1; corrupt data is quarantined beside
-the original file.
-
-## Known protocol limitations
-
-- Wayland has no universal “primary display” concept. The available COSMIC
-  extension controls only the output advertised as primary to XWayland.
-- True mirroring requires `zcosmic_output_manager_v1`; identical positions are
-  never used as a silent substitute.
-- `wlr-output-management` does not enumerate accepted fractional scales. Scale
-  choices are conservative and compositor-tested before application.
-- If output-management is absent, configuration is unavailable rather than
-  simulated. Use the mock mode for development.
-- The MVP identifies displays in the arrangement view. Per-output layer-shell
-  number overlays remain capability-gated until the UI and backend Wayland
-  output objects can be matched without crossing connection ownership.
-
-## Quality
+### Quality checks
 
 ```sh
-cargo fmt --check
+cargo fmt --all -- --check
 cargo test --all-features
 cargo clippy --all-features -- -W clippy::pedantic
-cargo check --all-features
+cargo build --all-features
 ```
 
-Ordinary tests use the mock backend and do not access hardware.
+Automated tests use the mock display backend and do not change the host's
+display configuration.
+
+### Documentation
+
+- [Architecture](docs/architecture.md)
+- [Profiles and automation](docs/profiles.md)
+- [Mirror-mode manual test guide](docs/mirror-manual-test.md)
+- [Supported protocols and known limitations](context/PROTOCOLS.md)
+
+## License
+
+COSMIC Display Control is released under the [Mozilla Public License 2.0](LICENSE).

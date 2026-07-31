@@ -5,11 +5,15 @@
 pub mod app;
 pub mod applet;
 mod arrangement;
+pub mod automation;
 pub mod backend;
 pub mod domain;
+mod hardware;
 pub mod i18n;
 mod identification;
+pub mod integration;
 pub mod persistence;
+pub mod profile;
 pub mod service;
 pub mod test_support;
 

@@ -6,13 +6,13 @@
 #![allow(clippy::too_many_lines, clippy::missing_errors_doc)]
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StandardMutex};
 
 use cosmic::app::Task;
 use cosmic::iced::event::wayland::{Event as WaylandEvent, OutputEvent};
 use cosmic::iced::event::{PlatformSpecific, listen_raw};
 use cosmic::iced::window;
-use cosmic::iced::{Alignment, Length, Subscription};
+use cosmic::iced::{Alignment, Length, Radians, Rotation, Subscription};
 use cosmic::prelude::*;
 use cosmic::widget;
 use tokio::sync::Mutex;
@@ -20,17 +20,27 @@ use wayland_client::protocol::wl_output::WlOutput;
 
 use crate::backend::{OutputBackend, WaylandBackend};
 use crate::domain::{
-    ConfigurationDraft, DisplayConfiguration, MirrorError, MirrorGroup, MirrorPlan, MirrorRequest,
-    ModeId, MoveDirection, ObservedSnapshot, OutputId, OutputKind, Point, Preset, Scale,
-    TransactionId, Transform, ValidationIssue, active_mirror_groups,
-    configuration_matches_snapshot, display_number, extend_configuration, move_selected_positions,
-    plan_mirror, rebase_draft, validate,
+    ConfigurationDraft, DisplayConfiguration, DisplayMode, MirrorError, MirrorGroup, MirrorPlan,
+    MirrorRequest, ModeId, MoveDirection, ObservedSnapshot, OutputId, OutputKind, PixelSize, Point,
+    Preset, Scale, TransactionId, Transform, ValidationIssue, active_mirror_groups,
+    configuration_matches_snapshot, configured_mirror_groups, display_number, extend_configuration,
+    move_selected_positions, plan_mirror, rebase_draft, validate,
 };
 use crate::identification::{
     IDENTIFICATION_DURATION, WaylandOutputRegistry, hide_surface, show_surface,
 };
+use crate::integration::{
+    NotificationAction, PortalNotificationOverlay, choose_profile_export_destination,
+    choose_profile_to_import,
+};
 use crate::persistence::{FileConfigurationStore, MemoryConfigurationStore};
-use crate::service::{DisplayService, NoopOverlay, ServiceError, TokioClock, TransactionState};
+use crate::profile::{
+    AutomationAction, AutomationTrigger, DisplayProfile, MatchConfidence, ProfileAdaptation,
+    ProfileId, ProfileKind, ProfileMatch,
+};
+use crate::service::{
+    DisplayService, NoopOverlay, NotificationOverlay, ServiceError, TokioClock, TransactionState,
+};
 use crate::test_support::MockBackend;
 use crate::{APP_ID, fl};
 
@@ -46,6 +56,75 @@ pub struct Flags {
 }
 
 type SharedService = Arc<Mutex<DisplayService>>;
+type NotificationActions = Arc<StandardMutex<tokio::sync::broadcast::Receiver<NotificationAction>>>;
+
+const DISPLAY_ICON: &str = "video-display-symbolic";
+const INTERNAL_DISPLAY_ICON: &str = "laptop-symbolic";
+const PROFILES_ICON: &str = "document-save-symbolic";
+
+fn output_tab_icon(kind: OutputKind) -> &'static str {
+    if kind == OutputKind::Internal {
+        INTERNAL_DISPLAY_ICON
+    } else {
+        DISPLAY_ICON
+    }
+}
+
+fn move_direction_icon(direction: MoveDirection) -> &'static str {
+    match direction {
+        MoveDirection::Left => "go-previous-symbolic",
+        MoveDirection::Right => "go-next-symbolic",
+        MoveDirection::Up => "go-up-symbolic",
+        MoveDirection::Down => "go-down-symbolic",
+    }
+}
+
+fn move_direction_label(direction: MoveDirection) -> String {
+    match direction {
+        MoveDirection::Left => fl!("move-left"),
+        MoveDirection::Right => fl!("move-right"),
+        MoveDirection::Up => fl!("move-up"),
+        MoveDirection::Down => fl!("move-down"),
+    }
+}
+
+fn orientation_radians(transform: Transform) -> f32 {
+    match transform {
+        Transform::Normal | Transform::Flipped => 0.0,
+        Transform::Rotate90 | Transform::Flipped90 => -std::f32::consts::FRAC_PI_2,
+        Transform::Rotate180 | Transform::Flipped180 => -std::f32::consts::PI,
+        Transform::Rotate270 | Transform::Flipped270 => -3.0 * std::f32::consts::FRAC_PI_2,
+    }
+}
+
+fn orientation_button(
+    id: OutputId,
+    configured: Transform,
+    transform: Transform,
+    degrees: &'static str,
+) -> widget::button::Button<'static, Message> {
+    let content = widget::row::with_capacity(2)
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .push(
+            widget::icon::from_name(DISPLAY_ICON)
+                .size(16)
+                .icon()
+                .rotation(Rotation::Floating(Radians(orientation_radians(transform)))),
+        )
+        .push(widget::text::body(degrees));
+
+    widget::button::custom(content)
+        .selected(configured == transform)
+        .name(format!("{} {degrees}", fl!("orientation")))
+        .on_press(Message::Transform(id, transform))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppPage {
+    Displays,
+    Profiles,
+}
 
 #[derive(Debug, Clone)]
 pub enum Message {
@@ -53,17 +132,21 @@ pub enum Message {
     Select(OutputId),
     Toggle(OutputId, bool),
     Primary(OutputId),
-    Mode(OutputId, ModeId),
+    Resolution(OutputId, Option<PixelSize>),
+    RefreshRate(OutputId, Option<u32>),
     Scale(OutputId, u16),
     Transform(OutputId, Transform),
     MoveSelected(OutputId, MoveDirection),
     Arrange(Vec<(OutputId, Point)>),
     DisplayFilter(widget::segmented_button::Entity),
     LayoutMode(widget::segmented_button::Entity),
+    MirrorTab(widget::segmented_button::Entity),
     ToggleMirrorOutput(OutputId, bool),
     SelectMirrorSource(OutputId),
     AcceptMirror,
     CancelMirror,
+    ConfirmDisableMirrorSource,
+    CancelDisableMirrorSource,
     Apply,
     Applied(Result<ServiceSnapshot, (ServiceSnapshot, String)>),
     Keep,
@@ -76,12 +159,27 @@ pub enum Message {
     IdentificationExpired(u64),
     WaylandOutput(OutputEvent, WlOutput),
     DismissError,
+    PageTab(widget::segmented_button::Entity),
+    ProfileNameChanged(String),
+    RememberProfile,
+    UseProfile(ProfileId),
+    RenameProfile(ProfileId),
+    DuplicateProfile(ProfileId),
+    DeleteProfile(ProfileId),
+    SetProfileAction(ProfileId, AutomationAction),
+    ToggleProfileTrigger(ProfileId, AutomationTrigger, bool),
+    RestoreHistory(usize),
+    ImportProfile,
+    ExportProfile(ProfileId, String),
+    SetTopologyDebounce(u64),
+    ProfileOperationFinished(Result<ServiceSnapshot, String>),
 }
 
 #[derive(Clone)]
 pub struct ReadyState {
     service: SharedService,
     snapshot: ServiceSnapshot,
+    notification_actions: Option<NotificationActions>,
 }
 
 impl std::fmt::Debug for ReadyState {
@@ -96,6 +194,15 @@ pub struct ServiceSnapshot {
     draft: ConfigurationDraft,
     transaction: TransactionState,
     confirmation_seconds_remaining: Option<u64>,
+    profiles: Vec<ProfileViewModel>,
+    history_count: usize,
+    topology_debounce_ms: u64,
+}
+
+#[derive(Debug, Clone)]
+struct ProfileViewModel {
+    profile: DisplayProfile,
+    matched: ProfileMatch,
 }
 
 pub struct DisplayApp {
@@ -107,15 +214,23 @@ pub struct DisplayApp {
     draft_dirty: bool,
     display_filters: widget::segmented_button::MultiSelectModel,
     layout_modes: widget::segmented_button::SingleSelectModel,
+    page_tabs: widget::segmented_button::SingleSelectModel,
+    mirror_tabs: widget::segmented_button::SingleSelectModel,
     selected: Option<OutputId>,
     transaction: TransactionState,
     confirmation_seconds_remaining: Option<u64>,
     error: Option<String>,
     mirror_dialog: Option<MirrorDialogState>,
+    disable_mirror_source_dialog: Option<DisableMirrorSourceDialogState>,
     identification_generation: u64,
     identification_deadline: Option<std::time::Instant>,
     identification_surfaces: Vec<(window::Id, String)>,
     wayland_outputs: WaylandOutputRegistry,
+    profile_name: String,
+    profiles: Vec<ProfileViewModel>,
+    history_count: usize,
+    topology_debounce_ms: u64,
+    notification_actions: Option<NotificationActions>,
 }
 
 fn display_filter_model() -> widget::segmented_button::MultiSelectModel {
@@ -142,16 +257,207 @@ fn layout_mode_model() -> widget::segmented_button::SingleSelectModel {
         .build()
 }
 
+fn page_tab_model() -> widget::segmented_button::SingleSelectModel {
+    widget::segmented_button::Model::builder()
+        .insert(|button| {
+            button
+                .text(fl!("displays-title"))
+                .icon(widget::icon::from_name(DISPLAY_ICON).icon())
+                .data(AppPage::Displays)
+                .activate()
+        })
+        .insert(|button| {
+            button
+                .text(fl!("profiles-title"))
+                .icon(widget::icon::from_name(PROFILES_ICON).icon())
+                .data(AppPage::Profiles)
+        })
+        .build()
+}
+
+fn page_tab_entity(
+    tabs: &widget::segmented_button::SingleSelectModel,
+    page: AppPage,
+) -> Option<widget::segmented_button::Entity> {
+    tabs.iter()
+        .find(|tab| tabs.data::<AppPage>(*tab) == Some(&page))
+}
+
+fn resolution_choices(modes: &[DisplayMode]) -> Vec<PixelSize> {
+    let mut seen = BTreeSet::new();
+    modes
+        .iter()
+        .filter_map(|mode| seen.insert(mode.size).then_some(mode.size))
+        .collect()
+}
+
+fn refresh_rate_choices(modes: &[DisplayMode], resolution: PixelSize) -> Vec<u32> {
+    let mut seen = BTreeSet::new();
+    modes
+        .iter()
+        .filter(|mode| mode.size == resolution)
+        .filter_map(|mode| {
+            seen.insert(mode.refresh_millihz)
+                .then_some(mode.refresh_millihz)
+        })
+        .collect()
+}
+
+fn configured_mode(modes: &[DisplayMode], selected: Option<ModeId>) -> Option<&DisplayMode> {
+    selected.and_then(|id| modes.iter().find(|mode| mode.id == id))
+}
+
+fn mode_for_resolution(
+    modes: &[DisplayMode],
+    selected: Option<ModeId>,
+    resolution: PixelSize,
+) -> Option<ModeId> {
+    let current = configured_mode(modes, selected);
+    if current.is_some_and(|mode| mode.size == resolution) {
+        return current.map(|mode| mode.id);
+    }
+
+    let current_refresh = current.map(|mode| mode.refresh_millihz);
+    let candidates = || modes.iter().filter(|mode| mode.size == resolution);
+    current_refresh
+        .and_then(|refresh| {
+            candidates()
+                .find(|mode| mode.refresh_millihz == refresh && mode.preferred)
+                .or_else(|| candidates().find(|mode| mode.refresh_millihz == refresh))
+        })
+        .or_else(|| {
+            candidates()
+                .filter(|mode| mode.preferred)
+                .max_by_key(|mode| mode.refresh_millihz)
+        })
+        .or_else(|| candidates().max_by_key(|mode| mode.refresh_millihz))
+        .map(|mode| mode.id)
+}
+
+fn mode_for_refresh_rate(
+    modes: &[DisplayMode],
+    selected: Option<ModeId>,
+    refresh_millihz: u32,
+) -> Option<ModeId> {
+    let current = configured_mode(modes, selected)?;
+    if current.refresh_millihz == refresh_millihz {
+        return Some(current.id);
+    }
+
+    modes
+        .iter()
+        .find(|mode| {
+            mode.size == current.size && mode.refresh_millihz == refresh_millihz && mode.preferred
+        })
+        .or_else(|| {
+            modes
+                .iter()
+                .find(|mode| mode.size == current.size && mode.refresh_millihz == refresh_millihz)
+        })
+        .map(|mode| mode.id)
+}
+
 fn configuration_layout_mode(configuration: &DisplayConfiguration) -> Preset {
     if configuration
         .outputs
         .values()
-        .any(|output| output.enabled && output.mirror_of.is_some())
+        .any(|output| output.mirror_of.is_some())
     {
         Preset::Mirror
     } else {
         Preset::Extend
     }
+}
+
+fn configured_mirror_group(
+    configuration: &DisplayConfiguration,
+    output: OutputId,
+) -> Option<MirrorGroup> {
+    configured_mirror_groups(configuration)
+        .into_iter()
+        .find(|group| group.output_ids.contains(&output))
+}
+
+fn mirror_control_role(
+    configuration: &DisplayConfiguration,
+    output: OutputId,
+) -> MirrorControlRole {
+    configured_mirror_group(configuration, output).map_or(MirrorControlRole::Standalone, |group| {
+        if group.source_output == output {
+            MirrorControlRole::Source
+        } else {
+            MirrorControlRole::Target
+        }
+    })
+}
+
+fn mirror_tab_model(
+    snapshot: &ObservedSnapshot,
+    group: &MirrorGroup,
+    selected: OutputId,
+) -> widget::segmented_button::SingleSelectModel {
+    let mut model = widget::segmented_button::Model::default();
+    let ordered = std::iter::once(group.source_output).chain(
+        group
+            .output_ids
+            .iter()
+            .copied()
+            .filter(|id| *id != group.source_output),
+    );
+    for id in ordered {
+        let Some(output) = snapshot.outputs.get(&id) else {
+            continue;
+        };
+        let number =
+            display_number(snapshot, id).map_or_else(|| "—".into(), |value| value.to_string());
+        let entity = model
+            .insert()
+            .text(format!("{number} · {}", crate::i18n::output_name(output)))
+            .icon(widget::icon::from_name(output_tab_icon(output.kind)).icon())
+            .data(id)
+            .id();
+        if id == selected {
+            model.activate(entity);
+        }
+    }
+    model
+}
+
+fn disable_mirror_source_request(
+    configuration: &DisplayConfiguration,
+    source: OutputId,
+) -> Option<DisableMirrorSourceDialogState> {
+    let group = configured_mirror_group(configuration, source)?;
+    if group.source_output != source {
+        return None;
+    }
+    let targets = group
+        .output_ids
+        .iter()
+        .copied()
+        .filter(|id| {
+            *id != source
+                && configuration
+                    .outputs
+                    .get(id)
+                    .is_some_and(|output| output.enabled)
+        })
+        .collect::<Vec<_>>();
+    (!targets.is_empty()).then_some(DisableMirrorSourceDialogState { source, targets })
+}
+
+fn disable_mirror_group(
+    configuration: &mut DisplayConfiguration,
+    state: &DisableMirrorSourceDialogState,
+) -> bool {
+    let mut changed = false;
+    for id in std::iter::once(state.source).chain(state.targets.iter().copied()) {
+        if let Some(output) = configuration.outputs.get_mut(&id) {
+            changed |= output.enabled;
+            output.enabled = false;
+        }
+    }
+    changed
 }
 
 fn identification_has_expired(
@@ -191,6 +497,19 @@ struct MirrorDialogState {
     selected: BTreeSet<OutputId>,
     source: Option<OutputId>,
     plan: Result<MirrorPlan, MirrorError>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DisableMirrorSourceDialogState {
+    source: OutputId,
+    targets: Vec<OutputId>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MirrorControlRole {
+    Source,
+    Target,
+    Standalone,
 }
 
 impl MirrorDialogState {
@@ -446,6 +765,17 @@ fn visible_selection(
         })
 }
 
+fn movable_selection(
+    configuration: &DisplayConfiguration,
+    selected: Option<OutputId>,
+) -> Option<OutputId> {
+    selected.filter(|id| {
+        configuration.outputs.get(id).is_some_and(|output| {
+            output.enabled && mirror_control_role(configuration, *id) != MirrorControlRole::Target
+        })
+    })
+}
+
 impl DisplayApp {
     async fn initialize(mode: BackendMode) -> Result<ReadyState, String> {
         let backend: Arc<dyn OutputBackend> = match mode {
@@ -462,34 +792,57 @@ impl DisplayApp {
                 FileConfigurationStore::for_current_user().map_err(|error| error.to_string())?,
             ),
         };
-        let service = DisplayService::new(
-            backend,
-            store,
-            Arc::new(TokioClock::default()),
-            Arc::new(NoopOverlay),
-        )
-        .await
-        .map_err(|error| error.to_string())?;
+        let (overlay, notification_actions): (
+            Arc<dyn NotificationOverlay>,
+            Option<NotificationActions>,
+        ) = match mode {
+            BackendMode::Wayland => match PortalNotificationOverlay::connect().await {
+                Ok(portal) => {
+                    let receiver = Arc::new(StandardMutex::new(portal.subscribe()));
+                    (Arc::new(portal), Some(receiver))
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "desktop notifications are unavailable");
+                    (Arc::new(NoopOverlay), None)
+                }
+            },
+            BackendMode::Simulated(_) => (Arc::new(NoopOverlay), None),
+        };
+        let service = DisplayService::new(backend, store, Arc::new(TokioClock::default()), overlay)
+            .await
+            .map_err(|error| error.to_string())?;
         let snapshot = service_snapshot(&service);
         Ok(ReadyState {
             service: Arc::new(Mutex::new(service)),
             snapshot,
+            notification_actions,
         })
     }
 
     fn replace_snapshot(&mut self, snapshot: ServiceSnapshot) {
         self.invalidate_mirror_dialog(snapshot.observed.generation);
+        self.disable_mirror_source_dialog = None;
         self.observed = Some(snapshot.observed);
         self.draft = Some(snapshot.draft);
         self.refresh_draft_dirty();
         self.transaction = snapshot.transaction;
         self.confirmation_seconds_remaining = snapshot.confirmation_seconds_remaining;
+        self.profiles = snapshot.profiles;
+        self.history_count = snapshot.history_count;
+        self.topology_debounce_ms = snapshot.topology_debounce_ms;
         self.sync_layout_mode();
         self.ensure_valid_selection();
     }
 
     fn refresh_snapshot(&mut self, snapshot: ServiceSnapshot) {
         self.invalidate_mirror_dialog(snapshot.observed.generation);
+        if self
+            .observed
+            .as_ref()
+            .is_some_and(|observed| observed.generation != snapshot.observed.generation)
+        {
+            self.disable_mirror_source_dialog = None;
+        }
         let previous_observed = self.observed.take();
         if self.draft_dirty {
             if let Some(draft) = &mut self.draft {
@@ -510,6 +863,9 @@ impl DisplayApp {
         self.refresh_draft_dirty();
         self.transaction = snapshot.transaction;
         self.confirmation_seconds_remaining = snapshot.confirmation_seconds_remaining;
+        self.profiles = snapshot.profiles;
+        self.history_count = snapshot.history_count;
+        self.topology_debounce_ms = snapshot.topology_debounce_ms;
         self.sync_layout_mode();
         self.ensure_valid_selection();
     }
@@ -535,12 +891,39 @@ impl DisplayApp {
         }
     }
 
+    fn current_page(&self) -> AppPage {
+        self.page_tabs
+            .active_data::<AppPage>()
+            .copied()
+            .unwrap_or(AppPage::Displays)
+    }
+
+    fn show_page(&mut self, page: AppPage) {
+        if let Some(tab) = page_tab_entity(&self.page_tabs, page) {
+            self.page_tabs.activate(tab);
+        }
+    }
+
+    fn sync_mirror_tabs(&mut self) {
+        self.mirror_tabs = self
+            .observed
+            .as_ref()
+            .zip(self.draft.as_ref())
+            .zip(self.selected)
+            .and_then(|((snapshot, draft), selected)| {
+                configured_mirror_group(&draft.configuration, selected)
+                    .map(|group| mirror_tab_model(snapshot, &group, selected))
+            })
+            .unwrap_or_default();
+    }
+
     fn ensure_valid_selection(&mut self) {
         let visibility = output_visibility(&self.display_filters);
         self.selected = self
             .observed
             .as_ref()
             .and_then(|snapshot| visible_selection(snapshot, self.selected, visibility));
+        self.sync_mirror_tabs();
     }
 
     fn identification_ready(&self) -> bool {
@@ -570,74 +953,375 @@ impl DisplayApp {
         };
         let output = &snapshot.outputs[&id];
         let configured = &draft.configuration.outputs[&id];
-        let modes = output.modes.iter().fold(
-            widget::column::with_capacity(output.modes.len()).spacing(4),
-            |column, mode| {
-                let label = format!(
-                    "{} × {} @ {:.2} Hz{}",
-                    mode.size.width,
-                    mode.size.height,
-                    f64::from(mode.refresh_millihz) / 1_000.0,
-                    if Some(mode.id) == configured.mode {
-                        format!(" · {}", fl!("selected"))
-                    } else {
-                        String::new()
-                    }
-                );
-                column.push(widget::button::text(label).on_press(Message::Mode(id, mode.id)))
-            },
+        let enabled = widget::settings::item(
+            fl!("enabled"),
+            widget::toggler(configured.enabled).on_toggle(move |value| Message::Toggle(id, value)),
         );
-        let scale_row = widget::row::with_capacity(6)
-            .spacing(8)
-            .align_y(Alignment::Center)
-            .push(widget::text::body(fl!("scale")))
-            .push(widget::button::text("100%").on_press(Message::Scale(id, 1_000)))
-            .push(widget::button::text("125%").on_press(Message::Scale(id, 1_250)))
-            .push(widget::button::text("150%").on_press(Message::Scale(id, 1_500)))
-            .push(widget::button::text("200%").on_press(Message::Scale(id, 2_000)));
-        let orientation = widget::row::with_capacity(5)
-            .spacing(8)
-            .push(widget::text::body(fl!("orientation")))
-            .push(widget::button::text("0°").on_press(Message::Transform(id, Transform::Normal)))
-            .push(widget::button::text("90°").on_press(Message::Transform(id, Transform::Rotate90)))
+        let settings: Element<'_, Message> = if mirror_control_role(&draft.configuration, id)
+            == MirrorControlRole::Target
+        {
+            widget::settings::section()
+                .title(crate::i18n::output_name(output))
+                .add(enabled)
+                .into()
+        } else {
+            let current_mode = configured_mode(&output.modes, configured.mode);
+            let resolutions = resolution_choices(&output.modes);
+            let selected_resolution = current_mode.map(|mode| mode.size);
+            let resolution_index = selected_resolution
+                .and_then(|selected| resolutions.iter().position(|size| *size == selected));
+            let resolution_labels = resolutions
+                .iter()
+                .map(|size| format!("{} × {}", size.width, size.height))
+                .collect::<Vec<_>>();
+            let resolution_values = resolutions.clone();
+            let resolution: Element<'_, Message> = if resolution_labels.is_empty() {
+                widget::text::body(fl!("mode-unavailable")).into()
+            } else {
+                widget::dropdown(resolution_labels, resolution_index, move |index| {
+                    Message::Resolution(id, resolution_values.get(index).copied())
+                })
+                .into()
+            };
+
+            let refresh_rates = selected_resolution.map_or_else(Vec::new, |resolution| {
+                refresh_rate_choices(&output.modes, resolution)
+            });
+            let refresh_rate_index = current_mode.and_then(|current| {
+                refresh_rates
+                    .iter()
+                    .position(|refresh| *refresh == current.refresh_millihz)
+            });
+            let refresh_rate_labels = refresh_rates
+                .iter()
+                .map(|refresh| format!("{:.2} Hz", f64::from(*refresh) / 1_000.0))
+                .collect::<Vec<_>>();
+            let refresh_rate_values = refresh_rates.clone();
+            let refresh_rate: Element<'_, Message> = if refresh_rate_labels.is_empty() {
+                widget::text::body(fl!("mode-unavailable")).into()
+            } else {
+                widget::dropdown(refresh_rate_labels, refresh_rate_index, move |index| {
+                    Message::RefreshRate(id, refresh_rate_values.get(index).copied())
+                })
+                .into()
+            };
+            let scale_row = widget::row::with_capacity(6)
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .push(widget::text::body(fl!("scale")))
+                .push(widget::button::text("100%").on_press(Message::Scale(id, 1_000)))
+                .push(widget::button::text("125%").on_press(Message::Scale(id, 1_250)))
+                .push(widget::button::text("150%").on_press(Message::Scale(id, 1_500)))
+                .push(widget::button::text("200%").on_press(Message::Scale(id, 2_000)));
+            let orientation = widget::row::with_capacity(5)
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .push(widget::text::body(fl!("orientation")))
+                .push(orientation_button(
+                    id,
+                    configured.transform,
+                    Transform::Normal,
+                    "0°",
+                ))
+                .push(orientation_button(
+                    id,
+                    configured.transform,
+                    Transform::Rotate90,
+                    "90°",
+                ))
+                .push(orientation_button(
+                    id,
+                    configured.transform,
+                    Transform::Rotate180,
+                    "180°",
+                ))
+                .push(orientation_button(
+                    id,
+                    configured.transform,
+                    Transform::Rotate270,
+                    "270°",
+                ));
+            widget::settings::section()
+                .title(crate::i18n::output_name(output))
+                .add(enabled)
+                .add(widget::settings::item(fl!("resolution"), resolution))
+                .add(widget::settings::item(fl!("refresh-rate"), refresh_rate))
+                .add(widget::settings::item(
+                    fl!("manufacturer-model"),
+                    widget::text::body(
+                        crate::i18n::manufacturer_model_name(output).unwrap_or_else(|| "—".into()),
+                    ),
+                ))
+                .add(widget::settings::item(
+                    fl!("position"),
+                    widget::text::body(format!(
+                        "{}, {}",
+                        configured.position.x, configured.position.y
+                    )),
+                ))
+                .add(scale_row)
+                .add(orientation)
+                .add(widget::button::text(fl!("make-primary")).on_press(Message::Primary(id)))
+                .into()
+        };
+        if configured_mirror_group(&draft.configuration, id).is_some() {
+            widget::column::with_capacity(2)
+                .spacing(12)
+                .push(
+                    widget::tab_bar::horizontal(&self.mirror_tabs)
+                        .button_spacing(8)
+                        .on_activate(Message::MirrorTab)
+                        .width(Length::Shrink),
+                )
+                .push(settings)
+                .into()
+        } else {
+            settings
+        }
+    }
+
+    fn profiles_view(&self) -> Element<'_, Message> {
+        let name = widget::text_input(fl!("profile-name"), &self.profile_name)
+            .on_input(Message::ProfileNameChanged);
+        let remember = widget::button::suggested(fl!("profile-remember"));
+        let remember = if self.profile_name.trim().is_empty() {
+            remember
+        } else {
+            remember.on_press(Message::RememberProfile)
+        };
+        let mut content = widget::column::with_capacity(self.profiles.len() + 6)
+            .spacing(16)
+            .padding(24)
+            .push(widget::text::title1(fl!("profiles-title")))
+            .push(widget::text::body(fl!("profiles-description")))
             .push(
-                widget::button::text("180°").on_press(Message::Transform(id, Transform::Rotate180)),
+                widget::row::with_capacity(2)
+                    .spacing(8)
+                    .align_y(Alignment::Center)
+                    .push(name)
+                    .push(remember),
             )
+            .push(widget::button::text(fl!("profile-import")).on_press(Message::ImportProfile))
+            .push(widget::text::caption(fl!("profile-export-privacy")))
+            .push(widget::text::caption(fl!("profile-debounce")))
             .push(
-                widget::button::text("270°").on_press(Message::Transform(id, Transform::Rotate270)),
+                widget::flex_row(
+                    [500_u64, 1_500, 3_000]
+                        .into_iter()
+                        .map(|milliseconds| {
+                            let label = format!("{milliseconds} ms");
+                            if self.topology_debounce_ms == milliseconds {
+                                widget::button::suggested(label).into()
+                            } else {
+                                widget::button::text(label)
+                                    .on_press(Message::SetTopologyDebounce(milliseconds))
+                                    .into()
+                            }
+                        })
+                        .collect::<Vec<Element<'_, Message>>>(),
+                )
+                .spacing(8),
             );
-        widget::settings::section()
-            .title(crate::i18n::output_name(output))
-            .add(widget::settings::item(
-                fl!("enabled"),
-                widget::toggler(configured.enabled)
-                    .on_toggle(move |value| Message::Toggle(id, value)),
-            ))
-            .add(widget::settings::item(
-                fl!("current-mode"),
-                if output.modes.is_empty() {
-                    Element::from(widget::text::body(fl!("mode-unavailable")))
-                } else {
-                    Element::from(modes)
-                },
-            ))
-            .add(widget::settings::item(
-                fl!("manufacturer-model"),
-                widget::text::body(
-                    crate::i18n::manufacturer_model_name(output).unwrap_or_else(|| "—".into()),
+        if let Some(error) = &self.error {
+            content = content.push(
+                widget::row::with_capacity(2)
+                    .spacing(8)
+                    .push(widget::text::body(error.clone()))
+                    .push(widget::button::text(fl!("close")).on_press(Message::DismissError)),
+            );
+        }
+
+        if self.profiles.is_empty() {
+            content = content.push(widget::text::body(fl!("profiles-empty")));
+        }
+        for view in &self.profiles {
+            let id = view.profile.id;
+            let kind = match view.profile.kind {
+                ProfileKind::Manual => fl!("profile-kind-manual"),
+                ProfileKind::Learned => fl!("profile-kind-learned"),
+            };
+            let match_label = profile_match_label(&view.matched);
+            let mut topology = widget::column::with_capacity(view.profile.outputs.len() + 2)
+                .spacing(4)
+                .push(widget::text::caption(format!("{kind} · {match_label}")));
+            for role in &view.profile.outputs {
+                let mode = role.configuration.mode.map_or_else(
+                    || fl!("profile-mode-adapt"),
+                    |mode| {
+                        format!(
+                            "{}×{} @ {:.2} Hz",
+                            mode.size.width,
+                            mode.size.height,
+                            f64::from(mode.refresh_millihz) / 1_000.0
+                        )
+                    },
+                );
+                topology = topology.push(widget::text::caption(format!(
+                    "{} · {mode} · {}%, ({}, {}){}",
+                    role.label,
+                    role.configuration.scale.thousandths() / 10,
+                    role.configuration.position.x,
+                    role.configuration.position.y,
+                    role.configuration
+                        .mirror_role
+                        .map_or_else(String::new, |_| format!(" · {}", fl!("mirror")))
+                )));
+            }
+            for reason in &view.matched.reasons {
+                let role = view
+                    .profile
+                    .outputs
+                    .iter()
+                    .find(|role| role.id == reason.role)
+                    .map_or_else(
+                        || fl!("display-number", number = reason.role.0),
+                        |role| role.label.clone(),
+                    );
+                let output = self
+                    .observed
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.outputs.get(&reason.output))
+                    .map_or_else(
+                        || fl!("display-number", number = reason.output.0),
+                        crate::i18n::output_name,
+                    );
+                let evidence = reason
+                    .evidence
+                    .iter()
+                    .map(|evidence| profile_evidence_label(evidence))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                topology = topology.push(widget::text::caption(fl!(
+                    "profile-match-reason",
+                    role = role,
+                    output = output,
+                    score = reason.score,
+                    evidence = evidence
+                )));
+            }
+            for adaptation in &view.matched.adaptations {
+                topology =
+                    topology.push(widget::text::caption(profile_adaptation_label(adaptation)));
+            }
+
+            let use_button = widget::button::suggested(fl!("profile-use"));
+            let use_button = if view.matched.candidate.is_some()
+                && view.matched.validation.is_empty()
+                && transaction_is_recoverable(&self.transaction)
+            {
+                use_button.on_press(Message::UseProfile(id))
+            } else {
+                use_button
+            };
+            let actions = widget::flex_row(vec![
+                use_button.into(),
+                widget::button::text(fl!("profile-rename"))
+                    .on_press(Message::RenameProfile(id))
+                    .into(),
+                widget::button::text(fl!("profile-duplicate"))
+                    .on_press(Message::DuplicateProfile(id))
+                    .into(),
+                widget::button::text(fl!("profile-delete"))
+                    .on_press(Message::DeleteProfile(id))
+                    .into(),
+                widget::button::text(fl!("profile-export"))
+                    .on_press(Message::ExportProfile(id, view.profile.name.clone()))
+                    .into(),
+            ])
+            .spacing(8);
+            let automation = widget::flex_row(vec![
+                automation_button(
+                    id,
+                    view.profile.action,
+                    AutomationAction::ApplyAutomatically,
+                    fl!("profile-action-auto"),
                 ),
-            ))
-            .add(widget::settings::item(
-                fl!("position"),
-                widget::text::body(format!(
-                    "{}, {}",
-                    configured.position.x, configured.position.y
-                )),
-            ))
-            .add(scale_row)
-            .add(orientation)
-            .add(widget::button::text(fl!("make-primary")).on_press(Message::Primary(id)))
-            .into()
+                automation_button(
+                    id,
+                    view.profile.action,
+                    AutomationAction::Ask,
+                    fl!("profile-action-ask"),
+                ),
+                automation_button(
+                    id,
+                    view.profile.action,
+                    AutomationAction::DoNothing,
+                    fl!("profile-action-none"),
+                ),
+            ])
+            .spacing(8);
+            let triggers = widget::flex_row(
+                [
+                    (
+                        AutomationTrigger::StableStartup,
+                        fl!("profile-trigger-startup"),
+                    ),
+                    (
+                        AutomationTrigger::Connected,
+                        fl!("profile-trigger-connected"),
+                    ),
+                    (
+                        AutomationTrigger::Disconnected,
+                        fl!("profile-trigger-disconnected"),
+                    ),
+                    (
+                        AutomationTrigger::DockConnected,
+                        fl!("profile-trigger-dock-connected"),
+                    ),
+                    (
+                        AutomationTrigger::DockDisconnected,
+                        fl!("profile-trigger-dock-disconnected"),
+                    ),
+                    (
+                        AutomationTrigger::AnyTopologyChange,
+                        fl!("profile-trigger-any"),
+                    ),
+                ]
+                .into_iter()
+                .map(|(trigger, label)| {
+                    let active = view.profile.triggers.contains(&trigger);
+                    let button = if active {
+                        widget::button::suggested(label)
+                    } else {
+                        widget::button::text(label)
+                    };
+                    button
+                        .on_press(Message::ToggleProfileTrigger(id, trigger, !active))
+                        .into()
+                })
+                .collect::<Vec<Element<'_, Message>>>(),
+            )
+            .spacing(8);
+            let card = widget::container(
+                widget::column::with_capacity(7)
+                    .spacing(8)
+                    .push(widget::text::title3(view.profile.name.clone()))
+                    .push(topology)
+                    .push(widget::text::caption(fl!("profile-automation")))
+                    .push(automation)
+                    .push(widget::text::caption(fl!("profile-triggers")))
+                    .push(triggers)
+                    .push(actions),
+            )
+            .padding(16)
+            .width(Length::Fill)
+            .class(cosmic::theme::Container::Card);
+            content = content.push(card);
+        }
+
+        if self.history_count > 1 {
+            let mut history = widget::row::with_capacity(self.history_count).spacing(8);
+            for index in 1..self.history_count {
+                history = history.push(
+                    widget::button::text(format!("{} {index}", fl!("profile-history-entry")))
+                        .on_press(Message::RestoreHistory(index)),
+                );
+            }
+            content = content
+                .push(widget::text::title3(fl!("profile-history")))
+                .push(history);
+        }
+        widget::scrollable(content).height(Length::Fill).into()
     }
 
     fn dismiss_identification(&mut self) -> Task<Message> {
@@ -722,15 +1406,23 @@ impl cosmic::Application for DisplayApp {
                 draft_dirty: false,
                 display_filters: display_filter_model(),
                 layout_modes: layout_mode_model(),
+                page_tabs: page_tab_model(),
+                mirror_tabs: widget::segmented_button::Model::default(),
                 selected: None,
                 transaction: TransactionState::Idle,
                 confirmation_seconds_remaining: None,
                 error: None,
                 mirror_dialog: None,
+                disable_mirror_source_dialog: None,
                 identification_generation: 0,
                 identification_deadline: None,
                 identification_surfaces: Vec::new(),
                 wayland_outputs: WaylandOutputRegistry::default(),
+                profile_name: String::new(),
+                profiles: Vec::new(),
+                history_count: 0,
+                notification_actions: None,
+                topology_debounce_ms: 1_500,
             },
             cosmic::iced::Task::perform(Self::initialize(flags.backend), Message::Ready)
                 .map(cosmic::Action::App),
@@ -738,6 +1430,34 @@ impl cosmic::Application for DisplayApp {
     }
 
     fn dialog(&self) -> Option<Element<'_, Message>> {
+        if let Some(state) = &self.disable_mirror_source_dialog {
+            let snapshot = self.observed.as_ref()?;
+            let source = validation_output_name(snapshot, state.source);
+            let targets = state.targets.iter().fold(
+                widget::column::with_capacity(state.targets.len()).spacing(4),
+                |column, &id| {
+                    column.push(widget::text::body(format!(
+                        "• {}",
+                        validation_output_name(snapshot, id)
+                    )))
+                },
+            );
+            return Some(
+                widget::dialog()
+                    .title(fl!("mirror-disable-source-title"))
+                    .body(fl!("mirror-disable-source-body", source = source))
+                    .control(targets)
+                    .primary_action(
+                        widget::button::destructive(fl!("mirror-disable-source-confirm"))
+                            .on_press(Message::ConfirmDisableMirrorSource),
+                    )
+                    .secondary_action(
+                        widget::button::text(fl!("cancel"))
+                            .on_press(Message::CancelDisableMirrorSource),
+                    )
+                    .into(),
+            );
+        }
         let state = self.mirror_dialog.as_ref()?;
         let snapshot = self.observed.as_ref()?;
         let current = &self.draft.as_ref()?.configuration;
@@ -822,6 +1542,18 @@ impl cosmic::Application for DisplayApp {
                 .center(Length::Fill)
                 .into();
         };
+        let navigation = widget::tab_bar::horizontal(&self.page_tabs)
+            .button_spacing(8)
+            .on_activate(Message::PageTab)
+            .width(Length::Fill);
+        if self.current_page() == AppPage::Profiles {
+            return widget::column::with_capacity(2)
+                .padding([12, 0])
+                .push(widget::container(navigation).padding([0, 24]))
+                .push(self.profiles_view())
+                .height(Length::Fill)
+                .into();
+        }
         let layout = widget::Canvas::new(crate::arrangement::Arrangement {
             snapshot,
             configuration: &draft.configuration,
@@ -830,15 +1562,6 @@ impl cosmic::Application for DisplayApp {
         })
         .width(Length::Fill)
         .height(Length::Fixed(280.0));
-        let arrangement_panel = widget::container(
-            widget::column::with_capacity(2)
-                .spacing(8)
-                .push(widget::text::body(fl!("drag-hint")))
-                .push(layout),
-        )
-        .padding([12, 16])
-        .width(Length::Fill)
-        .class(cosmic::theme::Container::Card);
         let display_filters = widget::segmented_control::horizontal(&self.display_filters)
             .on_activate(Message::DisplayFilter);
         let layout_modes = widget::segmented_control::horizontal(&self.layout_modes)
@@ -854,36 +1577,55 @@ impl cosmic::Application for DisplayApp {
                     .into(),
             );
         }
-        let identify = widget::button::text(fl!("identify"));
-        preset_controls.push(if self.identification_ready() {
-            identify.on_press(Message::Identify).into()
-        } else {
-            identify.into()
-        });
         let presets = widget::flex_row(preset_controls)
             .spacing(8)
             .align_items(Alignment::Center)
             .width(Length::Fill);
-        let nudge = self.selected.map(|id| {
-            widget::row::with_capacity(5)
+        let identify = widget::button::text(fl!("identify"));
+        let identify: Element<'_, Message> = if self.identification_ready() {
+            identify.on_press(Message::Identify).into()
+        } else {
+            identify.into()
+        };
+        let identify_row = widget::row::with_capacity(2)
+            .push(widget::space::horizontal())
+            .push(identify);
+        let arrangement_panel = widget::container(
+            widget::column::with_capacity(4)
                 .spacing(8)
-                .push(widget::text::body(fl!("keyboard-position")))
-                .push(
-                    widget::button::text("←")
-                        .on_press(Message::MoveSelected(id, MoveDirection::Left)),
-                )
-                .push(
-                    widget::button::text("→")
-                        .on_press(Message::MoveSelected(id, MoveDirection::Right)),
-                )
-                .push(
-                    widget::button::text("↑")
-                        .on_press(Message::MoveSelected(id, MoveDirection::Up)),
-                )
-                .push(
-                    widget::button::text("↓")
-                        .on_press(Message::MoveSelected(id, MoveDirection::Down)),
-                )
+                .push(presets)
+                .push(widget::text::body(fl!("drag-hint")))
+                .push(layout)
+                .push(identify_row),
+        )
+        .padding([12, 16])
+        .width(Length::Fill)
+        .class(cosmic::theme::Container::Card);
+        let nudge = movable_selection(&draft.configuration, self.selected).map(|id| {
+            [
+                MoveDirection::Left,
+                MoveDirection::Right,
+                MoveDirection::Up,
+                MoveDirection::Down,
+            ]
+            .into_iter()
+            .fold(
+                widget::row::with_capacity(5)
+                    .spacing(8)
+                    .align_y(Alignment::Center)
+                    .push(widget::text::body(fl!("keyboard-position"))),
+                |row, direction| {
+                    let label = move_direction_label(direction);
+                    row.push(
+                        widget::button::icon(
+                            widget::icon::from_name(move_direction_icon(direction)).size(16),
+                        )
+                        .tooltip(label.clone())
+                        .name(label)
+                        .on_press(Message::MoveSelected(id, direction)),
+                    )
+                },
+            )
         });
         let validation = self
             .draft
@@ -930,9 +1672,8 @@ impl cosmic::Application for DisplayApp {
         let mut content = widget::column::with_capacity(10)
             .spacing(16)
             .padding(24)
-            .push(widget::text::title1(fl!("app-title")))
-            .push(arrangement_panel)
-            .push(presets);
+            .push(navigation)
+            .push(arrangement_panel);
         if let Some(nudge) = nudge {
             content = content.push(nudge);
         }
@@ -980,18 +1721,37 @@ impl cosmic::Application for DisplayApp {
             Message::Ready(result) => match result {
                 Ok(ready) => {
                     self.service = Some(ready.service);
+                    self.notification_actions = ready.notification_actions;
                     self.replace_snapshot(ready.snapshot);
                 }
                 Err(error) => self.error = Some(error),
             },
-            Message::Select(id) => self.selected = Some(id),
+            Message::Select(id) => {
+                self.selected = Some(id);
+                self.sync_mirror_tabs();
+            }
+            Message::MirrorTab(tab) => {
+                if let Some(id) = self.mirror_tabs.data::<OutputId>(tab).copied() {
+                    self.mirror_tabs.activate(tab);
+                    self.selected = Some(id);
+                }
+            }
             Message::Toggle(id, value) => {
-                if self.editing_allowed()
-                    && let Some(draft) = &mut self.draft
-                    && let Some(output) = draft.configuration.outputs.get_mut(&id)
-                {
-                    output.enabled = value;
-                    self.draft_dirty = true;
+                if self.editing_allowed() {
+                    if !value
+                        && let Some(state) = self.draft.as_ref().and_then(|draft| {
+                            disable_mirror_source_request(&draft.configuration, id)
+                        })
+                    {
+                        self.disable_mirror_source_dialog = Some(state);
+                        return Task::none();
+                    }
+                    if let Some(draft) = &mut self.draft
+                        && let Some(output) = draft.configuration.outputs.get_mut(&id)
+                    {
+                        output.enabled = value;
+                        self.draft_dirty = true;
+                    }
                 }
             }
             Message::Primary(id) => {
@@ -1002,12 +1762,55 @@ impl cosmic::Application for DisplayApp {
                     self.draft_dirty = true;
                 }
             }
-            Message::Mode(id, mode) => {
+            Message::Resolution(id, resolution) => {
+                let next_mode = resolution.and_then(|resolution| {
+                    self.observed
+                        .as_ref()
+                        .and_then(|snapshot| snapshot.outputs.get(&id))
+                        .zip(
+                            self.draft
+                                .as_ref()
+                                .and_then(|draft| draft.configuration.outputs.get(&id)),
+                        )
+                        .and_then(|(observed, configured)| {
+                            mode_for_resolution(&observed.modes, configured.mode, resolution)
+                        })
+                });
                 if self.editing_allowed()
-                    && let Some(draft) = &mut self.draft
-                    && let Some(output) = draft.configuration.outputs.get_mut(&id)
+                    && let Some(next_mode) = next_mode
+                    && let Some(configured) = self
+                        .draft
+                        .as_mut()
+                        .and_then(|draft| draft.configuration.outputs.get_mut(&id))
+                    && configured.mode != Some(next_mode)
                 {
-                    output.mode = Some(mode);
+                    configured.mode = Some(next_mode);
+                    self.draft_dirty = true;
+                }
+            }
+            Message::RefreshRate(id, refresh_millihz) => {
+                let next_mode = refresh_millihz.and_then(|refresh_millihz| {
+                    self.observed
+                        .as_ref()
+                        .and_then(|snapshot| snapshot.outputs.get(&id))
+                        .zip(
+                            self.draft
+                                .as_ref()
+                                .and_then(|draft| draft.configuration.outputs.get(&id)),
+                        )
+                        .and_then(|(observed, configured)| {
+                            mode_for_refresh_rate(&observed.modes, configured.mode, refresh_millihz)
+                        })
+                });
+                if self.editing_allowed()
+                    && let Some(next_mode) = next_mode
+                    && let Some(configured) = self
+                        .draft
+                        .as_mut()
+                        .and_then(|draft| draft.configuration.outputs.get_mut(&id))
+                    && configured.mode != Some(next_mode)
+                {
+                    configured.mode = Some(next_mode);
                     self.draft_dirty = true;
                 }
             }
@@ -1138,6 +1941,17 @@ impl cosmic::Application for DisplayApp {
             Message::CancelMirror => {
                 self.mirror_dialog = None;
             }
+            Message::ConfirmDisableMirrorSource => {
+                if self.editing_allowed()
+                    && let Some(state) = self.disable_mirror_source_dialog.take()
+                    && let Some(draft) = &mut self.draft
+                {
+                    self.draft_dirty |= disable_mirror_group(&mut draft.configuration, &state);
+                }
+            }
+            Message::CancelDisableMirrorSource => {
+                self.disable_mirror_source_dialog = None;
+            }
             Message::Apply => {
                 let validation = self
                     .observed
@@ -1227,6 +2041,37 @@ impl cosmic::Application for DisplayApp {
                 return Task::batch([dismiss_identification, revert]);
             }
             Message::Tick => {
+                let notification_action = self.notification_actions.as_ref().and_then(|actions| {
+                    actions
+                        .try_lock()
+                        .ok()
+                        .and_then(|mut receiver| receiver.try_recv().ok())
+                });
+                match notification_action {
+                    Some(NotificationAction::Keep(transaction)) => {
+                        return service_task(
+                            self.service.as_ref(),
+                            ServiceOperation::ConfirmNotification(transaction),
+                            Message::Kept,
+                        );
+                    }
+                    Some(NotificationAction::Revert(transaction)) => {
+                        return service_task(
+                            self.service.as_ref(),
+                            ServiceOperation::RevertNotification(transaction),
+                            Message::Reverted,
+                        );
+                    }
+                    Some(NotificationAction::UndoProfile) => {
+                        return profile_service_task(
+                            self.service.as_ref(),
+                            ProfileOperation::UndoAutomatic,
+                            Message::ProfileOperationFinished,
+                        );
+                    }
+                    Some(NotificationAction::OpenProfiles) => self.show_page(AppPage::Profiles),
+                    None => {}
+                }
                 let expired = identification_has_expired(
                     self.identification_deadline,
                     std::time::Instant::now(),
@@ -1266,6 +2111,138 @@ impl cosmic::Application for DisplayApp {
                     return Task::batch(tasks);
                 }
             }
+            Message::PageTab(tab) => {
+                if self.page_tabs.data::<AppPage>(tab).is_some() {
+                    self.page_tabs.activate(tab);
+                }
+            }
+            Message::ProfileNameChanged(name) => self.profile_name = name,
+            Message::RememberProfile => {
+                let name = self.profile_name.clone();
+                self.profile_name.clear();
+                return profile_service_task(
+                    self.service.as_ref(),
+                    ProfileOperation::Remember(name),
+                    Message::ProfileOperationFinished,
+                );
+            }
+            Message::UseProfile(id) => {
+                self.show_page(AppPage::Displays);
+                return profile_service_task(
+                    self.service.as_ref(),
+                    ProfileOperation::Prepare(id),
+                    Message::ProfileOperationFinished,
+                );
+            }
+            Message::RenameProfile(id) => {
+                let name = self.profile_name.clone();
+                return profile_service_task(
+                    self.service.as_ref(),
+                    ProfileOperation::Rename(id, name),
+                    Message::ProfileOperationFinished,
+                );
+            }
+            Message::DuplicateProfile(id) => {
+                let name = self
+                    .profiles
+                    .iter()
+                    .find(|profile| profile.profile.id == id)
+                    .map_or_else(
+                        || fl!("profile-copy"),
+                        |profile| format!("{} ({})", profile.profile.name, fl!("profile-copy")),
+                    );
+                return profile_service_task(
+                    self.service.as_ref(),
+                    ProfileOperation::Duplicate(id, name),
+                    Message::ProfileOperationFinished,
+                );
+            }
+            Message::DeleteProfile(id) => {
+                return profile_service_task(
+                    self.service.as_ref(),
+                    ProfileOperation::Delete(id),
+                    Message::ProfileOperationFinished,
+                );
+            }
+            Message::SetProfileAction(id, action) => {
+                return profile_service_task(
+                    self.service.as_ref(),
+                    ProfileOperation::SetAction(id, action),
+                    Message::ProfileOperationFinished,
+                );
+            }
+            Message::ToggleProfileTrigger(id, trigger, enabled) => {
+                return profile_service_task(
+                    self.service.as_ref(),
+                    ProfileOperation::SetTrigger(id, trigger, enabled),
+                    Message::ProfileOperationFinished,
+                );
+            }
+            Message::RestoreHistory(index) => {
+                self.show_page(AppPage::Displays);
+                return profile_service_task(
+                    self.service.as_ref(),
+                    ProfileOperation::RestoreHistory(index),
+                    Message::ProfileOperationFinished,
+                );
+            }
+            Message::ImportProfile => {
+                let Some(service) = self.service.clone() else {
+                    return Task::none();
+                };
+                return cosmic::iced::Task::perform(
+                    async move {
+                        let Some(bytes) = choose_profile_to_import()
+                            .await
+                            .map_err(|error| error.to_string())?
+                        else {
+                            let service = service.lock().await;
+                            return Ok(service_snapshot(&service));
+                        };
+                        let mut service = service.lock().await;
+                        service
+                            .import_profile(&bytes)
+                            .await
+                            .map_err(|error| error.to_string())?;
+                        Ok(service_snapshot(&service))
+                    },
+                    Message::ProfileOperationFinished,
+                )
+                .map(cosmic::Action::App);
+            }
+            Message::ExportProfile(id, name) => {
+                let Some(service) = self.service.clone() else {
+                    return Task::none();
+                };
+                return cosmic::iced::Task::perform(
+                    async move {
+                        let service = service.lock().await;
+                        let bytes = service
+                            .export_profile(id)
+                            .map_err(|error| error.to_string())?;
+                        let snapshot = service_snapshot(&service);
+                        drop(service);
+                        let suggested = format!("{}.json", safe_file_name(&name));
+                        choose_profile_export_destination(&suggested, &bytes)
+                            .await
+                            .map_err(|error| error.to_string())?;
+                        Ok(snapshot)
+                    },
+                    Message::ProfileOperationFinished,
+                )
+                .map(cosmic::Action::App);
+            }
+            Message::SetTopologyDebounce(milliseconds) => {
+                return profile_service_task(
+                    self.service.as_ref(),
+                    ProfileOperation::SetDebounce(milliseconds),
+                    Message::ProfileOperationFinished,
+                );
+            }
+            Message::ProfileOperationFinished(result) => match result {
+                Ok(snapshot) => self.replace_snapshot(snapshot),
+                Err(error) => self.error = Some(error),
+            },
             Message::DismissError => {
                 let failed = matches!(self.transaction, TransactionState::Failed(_));
                 dismiss_error_state(&mut self.error, &mut self.transaction);
@@ -1279,6 +2256,7 @@ impl cosmic::Application for DisplayApp {
             }
         }
         self.sync_layout_mode();
+        self.sync_mirror_tabs();
         self.refresh_draft_dirty();
         Task::none()
     }
@@ -1342,15 +2320,156 @@ fn service_snapshot(service: &DisplayService) -> ServiceSnapshot {
         draft: service.draft.clone(),
         transaction: service.transaction.clone(),
         confirmation_seconds_remaining: service.confirmation_seconds_remaining(),
+        profiles: service
+            .profiles()
+            .iter()
+            .cloned()
+            .filter_map(|profile| {
+                service
+                    .match_profile(profile.id)
+                    .ok()
+                    .map(|matched| ProfileViewModel { profile, matched })
+            })
+            .collect(),
+        history_count: service.history().len(),
+        topology_debounce_ms: service.topology_debounce_ms(),
     }
+}
+
+fn profile_match_label(matched: &ProfileMatch) -> String {
+    let confidence = match matched.confidence {
+        MatchConfidence::Exact => fl!("profile-match-exact"),
+        MatchConfidence::Adaptable => fl!("profile-match-adaptable"),
+        MatchConfidence::Ambiguous => fl!("profile-match-ambiguous"),
+        MatchConfidence::Insufficient => fl!("profile-match-insufficient"),
+    };
+    format!(
+        "{confidence} · {} {}",
+        matched.score,
+        fl!("profile-match-points")
+    )
+}
+
+fn profile_adaptation_label(adaptation: &ProfileAdaptation) -> String {
+    match adaptation {
+        ProfileAdaptation::MissingOutput(_) => fl!("profile-change-output-missing"),
+        ProfileAdaptation::ExtraOutput(_) => fl!("profile-change-output-extra"),
+        ProfileAdaptation::ModeChanged { .. } => fl!("profile-change-mode"),
+        ProfileAdaptation::MirrorRemoved(_) => fl!("profile-change-mirror"),
+        ProfileAdaptation::PrimaryChanged => fl!("profile-change-primary"),
+    }
+}
+
+fn profile_evidence_label(evidence: &str) -> String {
+    match evidence {
+        "edid" => fl!("profile-evidence-edid"),
+        "make-model-serial" => fl!("profile-evidence-make-model-serial"),
+        "make-model" => fl!("profile-evidence-make-model"),
+        "connector" => fl!("profile-evidence-connector"),
+        "drm-path" => fl!("profile-evidence-drm"),
+        "dock" => fl!("profile-evidence-dock"),
+        "physical-size" => fl!("profile-evidence-size"),
+        "kind" => fl!("profile-evidence-kind"),
+        other => other.to_owned(),
+    }
+}
+
+fn automation_button(
+    id: ProfileId,
+    current: AutomationAction,
+    target: AutomationAction,
+    label: String,
+) -> Element<'static, Message> {
+    if current == target {
+        widget::button::suggested(label).into()
+    } else {
+        widget::button::text(label)
+            .on_press(Message::SetProfileAction(id, target))
+            .into()
+    }
+}
+
+fn safe_file_name(name: &str) -> String {
+    let value = name
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '-' | '_') {
+                character
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>();
+    value.trim_matches('-').to_owned()
 }
 
 #[derive(Clone, Copy)]
 enum ServiceOperation {
     Confirm,
     Revert,
+    ConfirmNotification(TransactionId),
+    RevertNotification(TransactionId),
     RefreshAndTick,
     DismissFailure,
+}
+
+enum ProfileOperation {
+    Remember(String),
+    Prepare(ProfileId),
+    Rename(ProfileId, String),
+    Duplicate(ProfileId, String),
+    Delete(ProfileId),
+    SetAction(ProfileId, AutomationAction),
+    SetTrigger(ProfileId, AutomationTrigger, bool),
+    RestoreHistory(usize),
+    UndoAutomatic,
+    SetDebounce(u64),
+}
+
+fn profile_service_task(
+    service: Option<&SharedService>,
+    operation: ProfileOperation,
+    message: fn(Result<ServiceSnapshot, String>) -> Message,
+) -> Task<Message> {
+    let Some(service) = service.cloned() else {
+        return Task::none();
+    };
+    cosmic::iced::Task::perform(
+        async move {
+            let mut service = service.lock().await;
+            let result: Result<(), ServiceError> = match operation {
+                ProfileOperation::Remember(name) => service
+                    .remember_current_configuration(name)
+                    .await
+                    .map(|_| ()),
+                ProfileOperation::Prepare(id) => service.prepare_profile(id).map(|_| ()),
+                ProfileOperation::Rename(id, name) => service.rename_profile(id, name).await,
+                ProfileOperation::Duplicate(id, name) => {
+                    service.duplicate_profile(id, name).await.map(|_| ())
+                }
+                ProfileOperation::Delete(id) => service.delete_profile(id).await,
+                ProfileOperation::SetAction(id, action) => {
+                    service.set_profile_action(id, action).await
+                }
+                ProfileOperation::SetTrigger(id, trigger, enabled) => {
+                    service.set_profile_trigger(id, trigger, enabled).await
+                }
+                ProfileOperation::RestoreHistory(index) => {
+                    service.restore_history(index, false).await.map(|_| ())
+                }
+                ProfileOperation::UndoAutomatic => {
+                    service.undo_automatic_profile().await.map(|_| ())
+                }
+                ProfileOperation::SetDebounce(milliseconds) => {
+                    service.set_topology_debounce_ms(milliseconds).await
+                }
+            };
+            result.map_err(|error| error.to_string())?;
+            Ok(service_snapshot(&service))
+        },
+        message,
+    )
+    .map(cosmic::Action::App)
 }
 
 fn service_task(
@@ -1366,7 +2485,18 @@ fn service_task(
             let mut service = service.lock().await;
             let result: Result<(), crate::service::ServiceError> = match operation {
                 ServiceOperation::Confirm => service.confirm().await,
-                ServiceOperation::Revert => service.revert().await,
+                ServiceOperation::Revert => {
+                    tracing::debug!("display rollback requested from settings UI");
+                    service.revert().await
+                }
+                ServiceOperation::ConfirmNotification(transaction) => service
+                    .confirm_from_notification(transaction)
+                    .await
+                    .map(|_| ()),
+                ServiceOperation::RevertNotification(transaction) => service
+                    .revert_from_notification(transaction)
+                    .await
+                    .map(|_| ()),
                 ServiceOperation::RefreshAndTick => match service.refresh().await {
                     Ok(()) => service.tick().await,
                     Err(error) => Err(error),
@@ -1466,6 +2596,21 @@ mod tests {
             .collect()
     }
 
+    fn display_mode(
+        id: u64,
+        width: u32,
+        height: u32,
+        refresh_millihz: u32,
+        preferred: bool,
+    ) -> DisplayMode {
+        DisplayMode {
+            id: ModeId(id),
+            size: PixelSize { width, height },
+            refresh_millihz,
+            preferred,
+        }
+    }
+
     #[test]
     fn display_filters_start_active_and_toggle_independently() {
         let mut filters = display_filter_model();
@@ -1494,7 +2639,233 @@ mod tests {
     }
 
     #[test]
-    fn layout_mode_classification_reflects_explicit_active_mirroring() {
+    fn page_tabs_start_on_displays_and_support_programmatic_navigation() {
+        let (mut app, _) = <DisplayApp as cosmic::Application>::init(
+            cosmic::Core::default(),
+            Flags {
+                backend: BackendMode::Simulated(2),
+            },
+        );
+
+        assert_eq!(app.current_page(), AppPage::Displays);
+        assert_eq!(
+            app.page_tabs.active_data::<AppPage>(),
+            Some(&AppPage::Displays)
+        );
+        let displays = page_tab_entity(&app.page_tabs, AppPage::Displays).unwrap();
+        assert!(app.page_tabs.icon(displays).is_some());
+
+        let profiles = page_tab_entity(&app.page_tabs, AppPage::Profiles).unwrap();
+        assert!(app.page_tabs.icon(profiles).is_some());
+        let _ = <DisplayApp as cosmic::Application>::update(&mut app, Message::PageTab(profiles));
+        assert_eq!(app.current_page(), AppPage::Profiles);
+        assert_eq!(
+            app.page_tabs.active_data::<AppPage>(),
+            Some(&AppPage::Profiles)
+        );
+
+        app.show_page(AppPage::Displays);
+        assert_eq!(app.current_page(), AppPage::Displays);
+    }
+
+    #[test]
+    fn official_cosmic_icons_match_output_kinds_and_move_directions() {
+        assert_eq!(output_tab_icon(OutputKind::Internal), INTERNAL_DISPLAY_ICON);
+        assert_eq!(output_tab_icon(OutputKind::External), DISPLAY_ICON);
+        assert_eq!(output_tab_icon(OutputKind::Unknown), DISPLAY_ICON);
+        assert_eq!(
+            move_direction_icon(MoveDirection::Left),
+            "go-previous-symbolic"
+        );
+        assert_eq!(
+            move_direction_icon(MoveDirection::Right),
+            "go-next-symbolic"
+        );
+        assert_eq!(move_direction_icon(MoveDirection::Up), "go-up-symbolic");
+        assert_eq!(move_direction_icon(MoveDirection::Down), "go-down-symbolic");
+        assert_eq!(
+            visible_text(&move_direction_label(MoveDirection::Left)),
+            "Move left"
+        );
+        assert_eq!(orientation_radians(Transform::Normal), 0.0);
+        assert_eq!(
+            orientation_radians(Transform::Rotate90),
+            -std::f32::consts::FRAC_PI_2
+        );
+        assert_eq!(
+            orientation_radians(Transform::Rotate180),
+            -std::f32::consts::PI
+        );
+        assert_eq!(
+            orientation_radians(Transform::Rotate270),
+            -3.0 * std::f32::consts::FRAC_PI_2
+        );
+    }
+
+    #[test]
+    fn mode_dropdown_choices_are_unique_and_keep_backend_order() {
+        let modes = vec![
+            display_mode(1, 1_920, 1_080, 60_000, false),
+            display_mode(2, 1_920, 1_080, 60_000, true),
+            display_mode(3, 1_920, 1_080, 75_000, false),
+            display_mode(4, 2_560, 1_440, 60_000, true),
+        ];
+
+        assert_eq!(
+            resolution_choices(&modes),
+            vec![
+                PixelSize {
+                    width: 1_920,
+                    height: 1_080,
+                },
+                PixelSize {
+                    width: 2_560,
+                    height: 1_440,
+                },
+            ]
+        );
+        assert_eq!(
+            refresh_rate_choices(
+                &modes,
+                PixelSize {
+                    width: 1_920,
+                    height: 1_080,
+                },
+            ),
+            vec![60_000, 75_000]
+        );
+    }
+
+    #[test]
+    fn resolution_selection_preserves_refresh_then_prefers_then_uses_highest() {
+        let target = PixelSize {
+            width: 2_560,
+            height: 1_440,
+        };
+        let preserving = vec![
+            display_mode(1, 1_920, 1_080, 60_000, true),
+            display_mode(2, 2_560, 1_440, 60_000, false),
+            display_mode(3, 2_560, 1_440, 144_000, true),
+        ];
+        assert_eq!(
+            mode_for_resolution(&preserving, Some(ModeId(1)), target),
+            Some(ModeId(2))
+        );
+
+        let preferred = vec![
+            display_mode(1, 1_920, 1_080, 75_000, true),
+            display_mode(2, 2_560, 1_440, 60_000, true),
+            display_mode(3, 2_560, 1_440, 144_000, false),
+        ];
+        assert_eq!(
+            mode_for_resolution(&preferred, Some(ModeId(1)), target),
+            Some(ModeId(2))
+        );
+
+        let highest = vec![
+            display_mode(1, 1_920, 1_080, 75_000, true),
+            display_mode(2, 2_560, 1_440, 60_000, false),
+            display_mode(3, 2_560, 1_440, 144_000, false),
+        ];
+        assert_eq!(
+            mode_for_resolution(&highest, Some(ModeId(1)), target),
+            Some(ModeId(3))
+        );
+    }
+
+    #[test]
+    fn refresh_selection_stays_within_the_configured_resolution() {
+        let modes = vec![
+            display_mode(1, 1_920, 1_080, 60_000, true),
+            display_mode(2, 1_920, 1_080, 144_000, false),
+            display_mode(3, 2_560, 1_440, 144_000, true),
+        ];
+
+        assert_eq!(
+            mode_for_refresh_rate(&modes, Some(ModeId(1)), 144_000),
+            Some(ModeId(2))
+        );
+        assert_eq!(mode_for_refresh_rate(&modes, Some(ModeId(1)), 75_000), None);
+        assert_eq!(mode_for_refresh_rate(&modes, None, 144_000), None);
+    }
+
+    #[test]
+    fn invalid_mode_dropdown_messages_do_not_dirty_the_draft() {
+        let snapshot = snapshot(1);
+        let initial_mode = snapshot.outputs[&OutputId(1)].current_mode;
+        let (mut app, _) = <DisplayApp as cosmic::Application>::init(
+            cosmic::Core::default(),
+            Flags {
+                backend: BackendMode::Simulated(1),
+            },
+        );
+        app.observed = Some(snapshot.clone());
+        app.draft = Some(ConfigurationDraft::from_snapshot(&snapshot));
+
+        let _ = <DisplayApp as cosmic::Application>::update(
+            &mut app,
+            Message::Resolution(OutputId(1), None),
+        );
+        let _ = <DisplayApp as cosmic::Application>::update(
+            &mut app,
+            Message::RefreshRate(OutputId(1), Some(75_000)),
+        );
+
+        assert!(!app.draft_dirty);
+        assert_eq!(
+            app.draft.as_ref().unwrap().configuration.outputs[&OutputId(1)].mode,
+            initial_mode
+        );
+    }
+
+    #[test]
+    fn mode_dropdown_messages_update_the_draft_with_compatible_modes() {
+        let mut snapshot = snapshot(1);
+        snapshot.outputs.get_mut(&OutputId(1)).unwrap().modes = vec![
+            display_mode(1, 1_920, 1_080, 60_000, true),
+            display_mode(2, 2_560, 1_440, 60_000, true),
+            display_mode(3, 2_560, 1_440, 144_000, false),
+        ];
+        snapshot.outputs.get_mut(&OutputId(1)).unwrap().current_mode = Some(ModeId(1));
+        let (mut app, _) = <DisplayApp as cosmic::Application>::init(
+            cosmic::Core::default(),
+            Flags {
+                backend: BackendMode::Simulated(1),
+            },
+        );
+        app.observed = Some(snapshot.clone());
+        app.draft = Some(ConfigurationDraft::from_snapshot(&snapshot));
+
+        let _ = <DisplayApp as cosmic::Application>::update(
+            &mut app,
+            Message::Resolution(
+                OutputId(1),
+                Some(PixelSize {
+                    width: 2_560,
+                    height: 1_440,
+                }),
+            ),
+        );
+        assert_eq!(
+            app.draft.as_ref().unwrap().configuration.outputs[&OutputId(1)].mode,
+            Some(ModeId(2))
+        );
+        assert!(app.draft_dirty);
+
+        app.draft_dirty = false;
+        let _ = <DisplayApp as cosmic::Application>::update(
+            &mut app,
+            Message::RefreshRate(OutputId(1), Some(144_000)),
+        );
+        assert_eq!(
+            app.draft.as_ref().unwrap().configuration.outputs[&OutputId(1)].mode,
+            Some(ModeId(3))
+        );
+        assert!(app.draft_dirty);
+    }
+
+    #[test]
+    fn layout_mode_classification_retains_configured_disabled_mirroring() {
         let observed = snapshot(3);
         let extended = DisplayConfiguration::from_snapshot(&observed);
         assert_eq!(configuration_layout_mode(&extended), Preset::Extend);
@@ -1504,11 +2875,80 @@ mod tests {
 
         mirrored.outputs.get_mut(&OutputId(2)).unwrap().enabled = false;
         mirrored.outputs.get_mut(&OutputId(3)).unwrap().enabled = false;
-        assert_eq!(configuration_layout_mode(&mirrored), Preset::Extend);
+        assert_eq!(configuration_layout_mode(&mirrored), Preset::Mirror);
         assert_eq!(
             configuration_layout_mode(&DisplayConfiguration::from_snapshot(&snapshot(1))),
             Preset::Extend
         );
+    }
+
+    #[test]
+    fn mirror_tabs_include_every_configured_member_with_the_source_first() {
+        let snapshot = snapshot(3);
+        let mut configuration = mirror_all(&snapshot);
+        configuration.outputs.get_mut(&OutputId(2)).unwrap().enabled = false;
+        let group = configured_mirror_group(&configuration, OutputId(2)).unwrap();
+
+        let tabs = mirror_tab_model(&snapshot, &group, OutputId(2));
+        let ids = tabs
+            .iter()
+            .filter_map(|tab| tabs.data::<OutputId>(tab).copied())
+            .collect::<Vec<_>>();
+
+        assert_eq!(ids, vec![OutputId(1), OutputId(2), OutputId(3)]);
+        assert!(tabs.iter().all(|tab| tabs.icon(tab).is_some()));
+        assert_eq!(
+            tabs.data::<OutputId>(tabs.active()).copied(),
+            Some(OutputId(2))
+        );
+    }
+
+    #[test]
+    fn mirror_targets_offer_only_target_controls() {
+        let snapshot = snapshot(3);
+        let configuration = mirror_all(&snapshot);
+
+        assert_eq!(
+            mirror_control_role(&configuration, OutputId(1)),
+            MirrorControlRole::Source
+        );
+        assert_eq!(
+            mirror_control_role(&configuration, OutputId(2)),
+            MirrorControlRole::Target
+        );
+        assert_eq!(
+            mirror_control_role(&DisplayConfiguration::from_snapshot(&snapshot), OutputId(2)),
+            MirrorControlRole::Standalone
+        );
+        assert_eq!(movable_selection(&configuration, Some(OutputId(2))), None);
+    }
+
+    #[test]
+    fn disabling_a_mirror_source_requires_confirmation_and_disables_its_targets() {
+        let snapshot = snapshot(3);
+        let mut configuration = mirror_all(&snapshot);
+        configuration.outputs.get_mut(&OutputId(3)).unwrap().enabled = false;
+
+        let request = disable_mirror_source_request(&configuration, OutputId(1)).unwrap();
+        assert_eq!(
+            request,
+            DisableMirrorSourceDialogState {
+                source: OutputId(1),
+                targets: vec![OutputId(2)],
+            }
+        );
+        assert!(disable_mirror_group(&mut configuration, &request));
+        assert!(!configuration.outputs[&OutputId(1)].enabled);
+        assert!(!configuration.outputs[&OutputId(2)].enabled);
+        assert_eq!(
+            configuration.outputs[&OutputId(2)].mirror_of,
+            Some(OutputId(1))
+        );
+        assert_eq!(
+            configuration.outputs[&OutputId(3)].mirror_of,
+            Some(OutputId(1))
+        );
+        assert!(disable_mirror_source_request(&configuration, OutputId(1)).is_none());
     }
 
     #[test]
@@ -1959,6 +3399,19 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn disabled_selection_does_not_offer_position_controls() {
+        let snapshot = snapshot(2);
+        let mut configuration = DisplayConfiguration::from_snapshot(&snapshot);
+        configuration.outputs.get_mut(&OutputId(2)).unwrap().enabled = false;
+
+        assert_eq!(
+            movable_selection(&configuration, Some(OutputId(1))),
+            Some(OutputId(1))
+        );
+        assert_eq!(movable_selection(&configuration, Some(OutputId(2))), None);
     }
 
     #[test]
