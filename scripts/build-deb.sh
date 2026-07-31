@@ -28,12 +28,19 @@ if [[ ! $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
     exit 1
 fi
 
-for command in cargo dpkg dpkg-deb dpkg-shlibdeps install; do
+for command in cargo dpkg dpkg-deb dpkg-parsechangelog dpkg-shlibdeps gzip install; do
     if ! command -v "$command" >/dev/null 2>&1; then
         echo "Required packaging command is unavailable: $command" >&2
         exit 1
     fi
 done
+
+changelog=$repo_root/debian/changelog
+changelog_version=$(dpkg-parsechangelog --file "$changelog" --show-field Version)
+if [[ $changelog_version != "$version" ]]; then
+    echo "Debian changelog version $changelog_version does not match Cargo version $version" >&2
+    exit 1
+fi
 
 if command -v desktop-file-validate >/dev/null 2>&1; then
     desktop-file-validate "$repo_root/resources/app.desktop"
@@ -76,6 +83,9 @@ install -Dm0644 "$repo_root/resources/applet.desktop" \
     "$package_root/usr/share/applications/${appid}Applet.desktop"
 install -Dm0644 "$repo_root/resources/app.metainfo.xml" \
     "$package_root/usr/share/metainfo/$appid.metainfo.xml"
+install -Dm0644 "$changelog" \
+    "$package_root/usr/share/doc/$package_name/changelog"
+gzip -9n "$package_root/usr/share/doc/$package_name/changelog"
 install -Dm0644 "$repo_root/LICENSE" \
     "$package_root/usr/share/doc/$package_name/copyright"
 

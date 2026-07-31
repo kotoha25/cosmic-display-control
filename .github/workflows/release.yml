@@ -89,7 +89,6 @@ jobs:
           fi
           dpkg-deb --info "$package"
           dpkg-deb --contents "$package"
-          lintian --fail-on error "$package"
           extract_dir=$(mktemp -d)
           trap 'rm -rf -- "$extract_dir"' EXIT
           dpkg-deb --extract "$package" "$extract_dir"
@@ -97,11 +96,13 @@ jobs:
           test -x "$extract_dir/usr/bin/cosmic-display-control-applet"
           test -f "$extract_dir/usr/share/applications/io.github.kotoha25.CosmicDisplayControl.desktop"
           test -f "$extract_dir/usr/share/applications/io.github.kotoha25.CosmicDisplayControlApplet.desktop"
+          test -f "$extract_dir/usr/share/doc/cosmic-display-control/changelog.gz"
           test -f "$extract_dir/usr/share/metainfo/io.github.kotoha25.CosmicDisplayControl.metainfo.xml"
           grep -Fxq 'Icon=preferences-desktop-display-symbolic' \
             "$extract_dir/usr/share/applications/io.github.kotoha25.CosmicDisplayControl.desktop"
           grep -Fxq 'Icon=preferences-desktop-display-symbolic' \
             "$extract_dir/usr/share/applications/io.github.kotoha25.CosmicDisplayControlApplet.desktop"
+          lintian --fail-on error "$package"
 
       - name: Generate checksums
         run: |
